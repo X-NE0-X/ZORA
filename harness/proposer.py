@@ -59,6 +59,8 @@ class FactorProposal:
     mechanism: str
     expected_sign: int
     raw_text: str
+    entry: str
+    holding_period: int
     parameters: dict = field(default_factory=dict)
 
     def checked(self, panel=None) -> CheckedFactor:
@@ -77,7 +79,7 @@ def _n_candidates(config, requested: int | None = None) -> int:
     return max(1, int(getattr(config, "candidates_per_round", 1) or 1))
 
 
-def _proposal_schema(n_candidates: int) -> dict:
+def _proposal_schema(n_candidates: int, reference_holding_period: int = 1) -> dict:
     item = {
         "type": "object",
         "properties": {
@@ -85,8 +87,10 @@ def _proposal_schema(n_candidates: int) -> dict:
             "rationale": {"type": "string"},
             "mechanism": {"type": "string"},
             "expected_sign": {"type": "integer", "enum": [1, -1]},
+            "entry": {"type": "string", "enum": ["next_open"]},
+            "holding_period": {"type": "integer", "minimum": 1, "default": reference_holding_period},
         },
-        "required": ["formula", "rationale", "mechanism", "expected_sign"],
+        "required": ["formula", "rationale", "mechanism", "expected_sign", "entry", "holding_period"],
         "additionalProperties": False,
     }
     item["properties"]["parameters"] = {
@@ -119,6 +123,7 @@ def system_prompt(config, n_candidates: int | None = None) -> str:
     cmp, direction = _cmp_and_dir(config)
     return promptlib.render(
         "system_propose", fields=", ".join(sorted(fields)), operators=operator_reference(),
+        reference_holding_period=config.hold_every,
         objective_label=_obj.label(config.objective), cmp=cmp, pass_line=f"{config.pass_line:g}",
         goodness_dir=direction,
         interpretability=promptlib.render("interpretability_block") if config.require_interpretability else "",
@@ -129,7 +134,7 @@ def system_prompt(config, n_candidates: int | None = None) -> str:
 def _strict_output_format(n):
     item = ('{"formula":"<expression with named IDs>","parameters":'
             '{"w":{"type":"Window","value":20}},"rationale":"<hypothesis>",'
-            '"mechanism":"<hypothesized driver>","expected_sign":1}')
+            '"mechanism":"<hypothesized driver>","expected_sign":1,"entry":"next_open","holding_period":1}')
     return ("STRICT JSON only; keys and types exactly as shown; parameters may be empty.\n"
             + (item if n == 1 else f'{{"candidates":[{item}]}}\nExactly {n} objects required.'))
 
@@ -172,6 +177,18 @@ def _history_block(history: list[dict]) -> str:
         keys += [k for k in m if k not in _HISTORY_METRICS]
         stats = "  ".join(f"{k}={_fmt_metric(k, m[k])}" for k in keys)
         block = f"  formula: {h['formula']}\n    IS: {stats}"
+        if "rank_ic" in h:
+            ic = h["rank_ic"]
+            block += (f"\n    mechanism: {h['mechanism']}"
+                      f"\n    trade: sign={h['expected_sign']:+d}, entry={h['entry']}, "
+                      f"holding_period={h['holding_period']} sessions. "
+                      f"IS mean RankIC ({ic['n_dates']} tradable dates): "
+                      + ", ".join(f"{k}={_fmt_metric(k, ic[k])} (n={ic['valid_dates'][k]})" for k in
+                                  ("close_to_close", "pre_entry_overnight", "open_to_open")))
+            book = h["portfolio"]
+            block += (f"\n    portfolio: members={book['members']}, "
+                      f"incremental net CAGR={_fmt_metric('cagr', book['delta_cagr'])}, "
+                      f"duplicate_of={book['duplicate_of'] or 'none'}")
         # Tri-alignment warnings (D2 field-mention / D3 sign-vs-IC) so the next
         # refine turn sees, and can fix, where the story diverged from the maths.
         notes = h.get("alignment")
@@ -217,10 +234,8 @@ def journal_as_of(journal: dict | None, as_of) -> dict | None:
     only difference is which run computed it. Rendering an ungated lesson would
     hand the model, at simulated T_n, a number that can only be computed from bars
     after T_n. So a lesson is shown only once its own OOS window has closed:
-    ``oos_end <= as_of``, where ``oos_end`` was derived in ``memory.lessons`` from
-    the ORIGINATING run's ``oos_days`` (a different run may have held out a
-    different horizon). A lesson with no usable ``oos_end`` is withheld --- fail
-    safe, because "unknown" must never read as "already knowable".
+    ``oos_end <= as_of``, using the last OOS bar scored by the originating run.
+    Observations with no usable close date cannot contribute to the prompt.
 
     Filtering happens HERE, at render time, and never at snapshot time: the
     unfiltered snapshot is what the manifest records, and ``as_of`` is
@@ -232,7 +247,7 @@ def journal_as_of(journal: dict | None, as_of) -> dict | None:
         cut = pd.Timestamp(as_of)
     except (TypeError, ValueError):
         # an unparseable T_n cannot establish that anything has closed
-        return {**journal, "wins": [], "losses": []}
+        return {"wins": [], "losses": [], "n_runs": 0}
 
     def _closed(lesson: dict) -> bool:
         end = lesson.get("oos_end")
@@ -243,10 +258,17 @@ def journal_as_of(journal: dict | None, as_of) -> dict | None:
         except (TypeError, ValueError):
             return False
 
+    if "observations" in journal:
+        from .memory import summarize_lessons
+        visible = (row for row in journal["observations"] if _closed(row))
+        return summarize_lessons(visible, journal["max_wins"], journal["max_losses"])
+
+    # A frozen summary can also be supplied directly (including by replay).
     return {
         **journal,
         "wins": [w for w in (journal.get("wins") or []) if _closed(w)],
         "losses": [l for l in (journal.get("losses") or []) if _closed(l)],
+        "library": [r for r in (journal.get("library") or []) if _closed(r)],
     }
 
 
@@ -318,7 +340,7 @@ def build_messages(config, history: list[dict] | None,
                    negatives: list[dict] | None = None,
                    prior_failures: list[dict] | None = None,
                    n_candidates: int = 1,
-                   journal: dict | None = None) -> list[dict]:
+                   journal: dict | None = None, library_members=None) -> list[dict]:
     cmp, _ = _cmp_and_dir(config)
     n = _n_candidates(config, n_candidates)
     if history:
@@ -344,7 +366,7 @@ def build_messages(config, history: list[dict] | None,
             output_format=_strict_output_format(n),
         )
     # Cross-run feedback is included only once its explicit OOS close is knowable.
-    known = journal_as_of(journal, config.research_date)
+    known = journal_as_of(journal, config.is_window()[1])
     if known and (known.get("wins") or known.get("losses")):
         content = content + "\n" + promptlib.render(
             "journal_block", n_runs=str(known.get("n_runs", "?")),
@@ -377,6 +399,11 @@ def build_messages(config, history: list[dict] | None,
     if bound_history:
         content += "\nExplicit parameter bindings for IS feedback:\n" + "\n".join(
             f"{h['formula']}: {json.dumps(h['parameters'], sort_keys=True)}" for h in bound_history)
+    if library_members:
+        content += "\nFrozen equal-weight incumbent trades:\n" + "\n".join(
+            json.dumps(trade, sort_keys=True) for trade in library_members)
+    elif library_members is not None:
+        content += "\nFrozen incumbent portfolio: cash (no admitted factors)."
     return [{"role": "user", "content": content}]
 
 
@@ -398,8 +425,12 @@ def _proposal_from_dict(obj: dict, raw_text: str,
     Split out of :func:`parse_proposal` so a multi-candidate response (a JSON
     array) can validate each element with identical rules; ``raw_text`` is kept on
     the proposal for provenance (all candidates from one call share it)."""
-    if not isinstance(obj, dict) or set(obj) != {"formula", "parameters", "rationale", "mechanism", "expected_sign"}:
-        raise ProposalError("proposal keys must exactly match strict v2 schema")
+    if not isinstance(obj, dict) or set(obj) != set(_proposal_schema(1)["required"]):
+        raise ProposalError("proposal keys must exactly match the trade proposal schema")
+    if obj["entry"] != "next_open":
+        raise ProposalError("entry must be next_open")
+    if type(obj["holding_period"]) is not int or obj["holding_period"] < 1:
+        raise ProposalError("holding_period must be a positive integer in trading sessions")
     if any(not isinstance(obj[k], str) for k in ("formula", "rationale", "mechanism")):
         raise ProposalError("formula/rationale/mechanism must be strings")
     if type(obj["expected_sign"]) is not int:
@@ -430,6 +461,8 @@ def _proposal_from_dict(obj: dict, raw_text: str,
 
     rationale = str(obj["rationale"]).strip()
     mechanism = str(obj.get("mechanism", "")).strip()
+    if not mechanism:
+        raise ProposalError("mechanism must describe the economic hypothesis")
 
     if require_interpretability:
         if len(rationale) < _MIN_RATIONALE:
@@ -463,6 +496,7 @@ def _proposal_from_dict(obj: dict, raw_text: str,
         rationale=rationale,
         mechanism=mechanism,
         expected_sign=sign,
+        entry=obj["entry"], holding_period=obj["holding_period"],
         raw_text=raw_text,
         parameters=parameters,
     )
@@ -489,7 +523,7 @@ def propose(provider, config, history: list[dict] | None = None,
         temperature=config.temperature,
         reasoning_effort=config.reasoning_effort,
         response_format={"type": "json_object"},
-        structured_schema=_proposal_schema(1), structured_retry_count=2,
+        structured_schema=_proposal_schema(1, config.hold_every), structured_retry_count=2,
     )
     proposal = parse_proposal(resp.text, config.require_interpretability)
     return proposal, resp
@@ -499,7 +533,7 @@ def propose_many(provider, config, history: list[dict] | None = None,
                  prior_factors: list[dict] | None = None,
                  negatives: list[dict] | None = None,
                  prior_failures: list[dict] | None = None,
-                 journal: dict | None = None
+                 journal: dict | None = None, library_members=None
                  ) -> tuple[list[FactorProposal], list[str], object]:
     """One completion proposes exactly the requested breadth.
 
@@ -509,14 +543,14 @@ def propose_many(provider, config, history: list[dict] | None = None,
     """
     n = _n_candidates(config)
     messages = build_messages(config, history, prior_factors, negatives,
-                              prior_failures, n_candidates=n, journal=journal)
+                              prior_failures, n_candidates=n, journal=journal, library_members=library_members)
     resp = complete_provider(
         provider, system_prompt(config, n_candidates=n), messages,
         model=config.model, seed=config.seed, max_tokens=config.max_tokens,
         temperature=config.temperature,
         reasoning_effort=config.reasoning_effort,
         response_format={"type": "json_object"},
-        structured_schema=_proposal_schema(n), structured_retry_count=2,
+        structured_schema=_proposal_schema(n, config.hold_every), structured_retry_count=2,
     )
     if n == 1:
         # Single-candidate rounds use the same strict parser as propose().

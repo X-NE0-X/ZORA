@@ -9,10 +9,12 @@ Two guarantees the whole Pass/Fail claim rests on:
 """
 import numpy as np
 import pandas as pd
+import pytest
 
 from harness.config import RunConfig
 from harness.data import make_synthetic
 from harness.factor.contract import compile_factor
+from harness.factor.evaluate import FactorEvalError
 from harness.runner import optimize
 from harness.validate import evaluate_windows
 
@@ -66,6 +68,16 @@ def test_overlapping_config_still_never_leaks():
     # the clamp really fired: the requested oos_start (2019) is inside IS, yet no
     # scored OOS bar is on or before is_end (2020-12-31)
     assert w["oos_index"].min() > pd.Timestamp("2020-12-31")
+
+
+def test_oos_mathematical_admission_checks_only_scored_bars():
+    cfg = RunConfig(symbols=SYMS, research_date="2021-01-01",
+                    is_start="2020-01-01", is_end="2021-01-01",
+                    oos_start="2020-12-01", oos_end="2021-03-31")
+    panel = make_synthetic(SYMS, "2020-01-01", "2021-03-31")
+    panel.fields["volume"].loc["2021-01-02":] = 42.0
+    with pytest.raises(FactorEvalError, match="DEGENERATE"):
+        evaluate_windows(compile_factor("volume", {}), panel, cfg)
 
 
 def test_optimize_ignores_oos_horizon():

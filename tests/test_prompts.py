@@ -15,7 +15,7 @@ import tempfile
 
 from harness import promptlib
 from harness.config import RunConfig
-from harness.proposer import build_messages, system_prompt
+from harness.proposer import build_messages, parse_proposal, system_prompt
 from harness.factor.protocol import STRICT
 
 
@@ -164,6 +164,7 @@ def test_render_substitutes_everything():
         "system_propose", fields="close, volume", operators="rank, ts_mean",
         objective_label="Sortino", cmp=">=", pass_line="1",
         goodness_dir="higher is better", interpretability="",
+        reference_holding_period=1,
         output_format='{"formula": "rank(close)"}',
     )
     assert "close, volume" in txt and "rank, ts_mean" in txt and "Sortino" in txt
@@ -177,6 +178,16 @@ def test_interpretability_prompt_respects_contract():
     assert "INTERPRETABILITY REQUIRED" not in off
     assert "economic HYPOTHESIS" in on
     assert "Local software controls admission and scoring" in on
+
+
+@pytest.mark.parametrize("breadth", [1, 4])
+def test_initial_prompt_example_is_an_admissible_candidate(breadth):
+    config = RunConfig(candidates_per_round=breadth, require_interpretability=True)
+    content = build_messages(config, None, n_candidates=breadth)[0]["content"]
+    # Read the concrete JSON item users and models actually see in the prompt.
+    item, _ = json.JSONDecoder().raw_decode(content[content.index('{"formula"'):])
+    proposal = parse_proposal(json.dumps(item), require_interpretability=True)
+    assert proposal.checked().bindings() == item["parameters"]
 
 
 def test_research_discipline_constraints_present():

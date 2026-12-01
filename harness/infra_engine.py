@@ -277,53 +277,24 @@ def _num(mapping: dict, key: str) -> float:
 
 
 def _resolve_no_downside(out: dict, metric_map: dict) -> None:
-    """In place: rescue the ratios that are NaN only because there was NO downside.
+    """Resolve a zero denominator for an active book using the engine's numerator.
 
-    BacktestEngine leaves ``sortino_ratio`` NaN when the downside deviation of the
-    excess returns is 0, ``calmar_ratio`` NaN when max drawdown is 0, and
-    ``sharpe_ratio`` NaN when the excess-return volatility is 0 --- in every case
-    it is the *denominator* that vanished, not the book that broke.
-    Left as NaN they are indistinguishable from an uncomputable metric, and
-    :func:`harness.objective.goodness` maps NaN to ``-inf`` "so an uncomputable
-    metric never wins": the one window without a single losing bar would then
-    rank below every losing window and auto-FAIL the Pass Line.
-
-    The two NaNs are separated here, using only fields BacktestEngine itself
-    reports (no re-derivation of its formulas):
-
-      * the downside/drawdown/volatility is identically zero
-        (``yield_downside_deviation`` / ``maxdd_rate`` / ``yield_volatility``
-        == 0), the window actually made money
-        (``annualized_return_rate`` > 0) and the book held exposure
-        (:func:`harness.objective.is_active`) -> the ratio's limit is ``+inf``,
-        which is exactly what "no downside at all" is worth. It wins comparisons
-        and clears any finite Pass Line, as it should.
-      * anything else --- empty/degenerate book, fewer than two bars, invalid NAV
-        --- stays NaN, i.e. still the worst possible score.
-
-    The activity gate is what keeps that honest. Against the pinned 2% risk-free
-    a flat all-zero book has excess returns of ``-rf`` every bar, so its downside
-    is non-zero and this branch is unreachable for it today; the moment the
-    risk-free rate is 0 it *would* be reachable, and promoting the empty book to
-    ``+inf`` would hand the optimiser a perfect score for holding nothing.
+    Sharpe follows the sign of mean excess return. Sortino reaches positive
+    infinity with positive excess return and zero downside. Calmar reaches
+    positive infinity with positive CAGR and zero drawdown. Leave 0/0 undefined.
     """
     if not _obj.is_active(out):
         return
-    # NaN-safe: a NaN annualised return fails this test, as it must.
-    if not (_num(metric_map, "annualized_return_rate") > 0.0):
-        return
+    excess = _num(metric_map, "mean_excess_return")
     if (math.isnan(out["sortino"])
-            and _num(metric_map, "yield_downside_deviation") == 0.0):
+            and excess > 0.0 and _num(metric_map, "yield_downside_deviation") == 0.0):
         out["sortino"] = math.inf
-    if math.isnan(out["calmar"]) and _num(metric_map, "maxdd_rate") == 0.0:
+    if (math.isnan(out["calmar"]) and out["cagr"] > 0.0
+            and _num(metric_map, "maxdd_rate") == 0.0):
         out["calmar"] = math.inf
-    # Sharpe for the same reason. A literally zero-variance return stream is a
-    # rarer degeneracy than "no losing bar" --- it needs EVERY bar identical ---
-    # but sharpe is a first-class objective in the registry, so leaving it out
-    # would keep exactly the bug this function exists to fix, just on a metric
-    # nobody happened to test.
-    if math.isnan(out["sharpe"]) and _num(metric_map, "yield_volatility") == 0.0:
-        out["sharpe"] = math.inf
+    if (math.isnan(out["sharpe"]) and _num(metric_map, "yield_volatility") == 0.0
+            and math.isfinite(excess) and excess != 0.0):
+        out["sharpe"] = math.copysign(math.inf, excess)
 
 
 def adapt_metrics(

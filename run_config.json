@@ -56,6 +56,7 @@
   "retry_backoff": 1.0,
   "retry_max_delay": 30.0,
   "math_contract": "strict-math-v2",
+  "trade_contract": "next-open-portfolio-v1",
   "memory": true,
   "seed": 17,
   "max_tokens": 10000,

@@ -12,10 +12,12 @@ verdict) is deterministic and vendor-free.
 """
 from __future__ import annotations
 
+import math
 import os
 import pathlib
 import time
 import warnings
+from contextlib import nullcontext
 from typing import cast
 
 import pandas as pd
@@ -25,16 +27,17 @@ from . import infra_engine
 from . import objective as _obj
 from . import preflight
 from . import promptlib
-from .backtest import metrics, run_backtest
+from .backtest import metrics, replay_weights, run_backtest
 from .config import RunConfig
 from .cancellation import check_cancelled, cancellable_sleep
 from .data import _harness_root, load_panel, resolve_parquet_paths
 from .calendars import session_bounds
 from .factor.evaluate import FactorEvalError, evaluate
-from .factor.contract import compile_factor, ContractError, POLICY_HASH
+from .factor.contract import POLICY_HASH
 from .factor.checked_evaluate import ResearchScope
 from .factor.protocol import configured_contract, require_contract
 from .parallel import pool_for
+from .portfolio import CandidateScoring, Trade, known_members
 from .proposer import ProposalError, journal_as_of, propose_many
 from .providers import close_provider, get_provider
 from .providers.base import LLMProvider, complete_provider
@@ -62,14 +65,16 @@ def _register_factor(panel, formula, config: RunConfig) -> dict | None:
 def _is_metrics(formula, panel, config: RunConfig) -> dict:
     """Metrics on the IS window only (no OOS is ever looked at here)."""
     is_start, is_end = config.is_window()
-    panel = panel.slice(end=is_end)
-    signal = evaluate(formula, panel, scope=ResearchScope(is_start, is_end, "IS"))
-    bt = run_backtest(
-        signal, panel, config.cost_bps, config.gross, config.initial_cash,
-        weight_config=config.backtest_weight_config(),
-        close_delisted_at_last=config.close_delisted_at_last,
-    )
-    is_start, is_end = config.is_window()
+    if len(panel.dates) and panel.dates[-1] > is_end:
+        panel = panel.slice(end=is_end)
+    if isinstance(formula, pd.DataFrame):
+        bt = replay_weights(formula.loc[:is_end], panel, config.cost_bps, config.gross, config.initial_cash,
+                            config.close_delisted_at_last)
+    else:
+        signal = evaluate(formula, panel, scope=ResearchScope(is_start, is_end, "IS"))
+        bt = run_backtest(signal, panel, config.cost_bps, config.gross, config.initial_cash,
+                          weight_config=config.backtest_weight_config(),
+                          close_delisted_at_last=config.close_delisted_at_last)
     idx = bt["strategy_returns"].index
     mask = (idx >= is_start) & (idx <= is_end)
     sub = {"strategy_returns": bt["strategy_returns"][mask],
@@ -266,15 +271,15 @@ def _usage_total(records: list[dict]) -> dict | None:
 def optimize(provider, config: RunConfig, panel, log=None,
              prior_factors: list[dict] | None = None,
              prior_failures: list[dict] | None = None,
-             journal: dict | None = None, sleep=None, pool=None) -> dict:
+             journal: dict | None = None, sleep=None, pool=None, incumbents=None) -> dict:
     """Iteratively propose+refine on IS; return best proposal + history.
 
     ``prior_factors`` (PASS factors from earlier walk-forward dates) and
     ``prior_failures`` (their OOS FAILURES) are passed to the proposer as
     learning-by-doing context; ``journal`` adds the same from PREVIOUS RUNS (see
     :mod:`harness.memory`), point-in-time gated at render time against this
-    date's T_n. None of the three touch the deterministic scoring, only what the
-    model sees.
+    date's T_n. Only closed, compatible library admissions contribute sleeves
+    to the portfolio. Each research date freezes those constituents before scoring.
 
     Within a date, candidates that are rejected or uncomputable
     are collected into ``negatives`` and fed back to the proposer as dead ends, so
@@ -301,7 +306,28 @@ def optimize(provider, config: RunConfig, panel, log=None,
     # consecutive transient provider failures --- drives the exponential backoff
     # below, and resets the moment the provider answers at all.
     n_transient = 0
+    start, end = config.is_window()
+    training = panel.slice(end=end)
+    visible_journal = journal_as_of(journal, end) or {}
+    members = known_members([*(incumbents or ()), *(prior_factors or ()),
+                             *visible_journal.get("library", ())], training, config)
+    scoring = CandidateScoring(members, training, config, ResearchScope(start, end, "IS"))
+    library_members = [trade.record() for trade in scoring.library.members]
     best = None
+    addition = None
+
+    def score_batch(books):
+        if pool is not None:
+            return pool.metrics(books, training, config)
+        results = []
+        for weights in books:
+            check_cancelled()
+            try:
+                results.append((True, _is_metrics(weights, training, config)))
+            except FactorEvalError as exc:
+                results.append((False, str(exc)))
+        return results
+
     for it in range(config.max_iters):
         check_cancelled()
         # ONE provider call per round returns up to n_cand candidates (default 1),
@@ -315,7 +341,7 @@ def optimize(provider, config: RunConfig, panel, log=None,
         try:
             proposals, parse_errors, resp = propose_many(
                 provider, config, history or None, prior_factors,
-                negatives or None, prior_failures, journal,
+                negatives or None, prior_failures, journal, library_members=library_members,
             )
         except ProposalError as exc:
             # The provider ANSWERED (its output merely failed to validate), so the
@@ -389,138 +415,50 @@ def optimize(provider, config: RunConfig, panel, log=None,
                 log(f"  [iter {it}] rejected candidate: {reason}")
             negatives.append({"formula": None, "reason": reason})
 
-        # --- fold ONE candidate's outcome into the run state ------------------
-        # Every mutation of ``negatives`` / ``history`` / ``best`` happens here,
-        # and BOTH drivers below call it in ascending candidate order. That is
-        # what lets the parallel path reproduce the serial one exactly: the two
-        # lists are rendered into the NEXT round's prompt in list order, and the
-        # incumbent keeps an exact tie (which is reachable --- ``f`` and ``2.0*f``
-        # score identically once the book is demeaned and rescaled), so any
-        # reordering would change the prompt, the recorded trace, and sometimes
-        # the winner.
-        def fold(ci: int, proposal, kind: str, payload) -> None:
-            nonlocal best
+        outcomes = scoring.round(proposals, it, score_batch)
+        for ci, (proposal, (kind, payload)) in enumerate(zip(proposals, outcomes, strict=True)):
+            check_cancelled()
             tag = f"iter {it}" if n_cand == 1 else f"iter {it}.{ci}"
-
-            if kind == "structure":
+            if kind != "ok":
+                negatives.append({"formula": proposal.formula, "parameters": proposal.parameters,
+                                  "reason": f"{kind}: {payload}"})
                 if log:
-                    log(f"  [{tag}] structure reject: {payload}  {proposal.formula}")
-                negatives.append(
-                    {"formula": proposal.formula, "parameters": proposal.parameters,
-                     "reason": f"structure: {payload}"})
-                return
-            if kind == "uncomputable":
-                if log:
-                    log(f"  [{tag}] uncomputable formula: {payload}")
-                negatives.append(
-                    {"formula": proposal.formula,
-                     "parameters": proposal.parameters,
-                     "reason": f"uncomputable: {payload}"})
-                return
-
-            m = payload
-            # D2/D3 (tri-alignment, warn): a computable candidate whose story
-            # ignores a field it uses (D2) or whose realised in-sample IC sign
-            # contradicts the declared expected_sign (D3). Non-fatal --- surfaced
-            # here and fed back to the proposer via history, never a rejection.
-            # Deterministic (no provider call), so record/replay is unaffected.
-            # Stays in the PARENT even with workers: it is one extra signal
-            # evaluation --- milliseconds against a multi-second backtest --- and
-            # keeping it here means a worker ships back nothing but a metrics dict.
-            align_notes: list[str] = []
-            if config.tri_align:
-                align_notes = alignment.soft_warnings(proposal, panel, config)
-                if align_notes and log:
-                    for note in align_notes:
-                        log(f"  [{tag}] alignment warn: {note}")
-
-            entry = {
-                "iteration": it,
-                "candidate": ci,
-                "formula": proposal.formula,
-                "rationale": proposal.rationale,
-                "mechanism": proposal.mechanism,
-                "expected_sign": proposal.expected_sign,
-                "is_metrics": m,
-                "alignment": align_notes,
-                "prompt_hash": resp.prompt_hash,
-            }
-            entry["parameters"] = proposal.parameters
-            entry["checked_factor"] = proposal.checked(panel)
+                    log(f"  [{tag}] {kind}: {payload}  {proposal.formula}")
+                continue
+            checked, m, ic, comparison = payload
+            notes = alignment.soft_warnings(proposal, training, config, ic) if config.tri_align else []
+            entry = {"iteration": it, "candidate": ci, "formula": proposal.formula,
+                     "parameters": proposal.parameters, "checked_factor": checked,
+                     "rationale": proposal.rationale, "mechanism": proposal.mechanism,
+                     "expected_sign": proposal.expected_sign, "entry": proposal.entry,
+                     "holding_period": proposal.holding_period, "rank_ic": ic,
+                     "is_metrics": m, "alignment": notes, "portfolio": comparison,
+                     "prompt_hash": resp.prompt_hash}
             history.append(entry)
-            active = _obj.is_active(m)
-            n_active = int(m.get("n_active", 0))
-            enough_is = n_active >= config.min_is_days
+            score = _obj.value(m, obj)
+            gain = comparison["delta_cagr"]
             if log:
-                log(f"  [{tag}] IS {_obj.label(obj)}="
-                    f"{_obj.value(m, obj):.4f}  {proposal.formula}"
-                    f"{'' if active else '  [inactive book -- skipped]'}"
-                    f"{'' if enough_is else f'  [IS live bars {n_active} < {config.min_is_days} -- skipped]'}")
-
-            # Never let a degenerate empty book (~zero exposure) win the search:
-            # its metrics are vacuous and some objectives would rank it best.
-            if not active or not enough_is:
-                return
-            if best is None or _obj.better(
-                _obj.value(m, obj), _obj.value(best["is_metrics"], obj), obj
-            ):
+                log(f"  [{tag}] IS {_obj.label(obj)}={score:.4f}  {proposal.formula}  "
+                    f"net CAGR gain={gain}  duplicate={comparison['duplicate_of']}")
+                for note in notes:
+                    log(f"  [{tag}] alignment warn: {note}")
+            if not _obj.is_active(m) or m.get("n_active", 0) < config.min_is_days or math.isnan(score):
+                continue
+            if best is None or _obj.better(score, _obj.value(best["is_metrics"], obj), obj):
                 best = entry
-
-        def screen(ci: int, proposal):
-            """``(kind, payload)`` if the candidate is already dead, else ``(None, None)``.
-
-            Always runs in the parent. Mandatory admission is deterministic and
-            provider-free; the optional annotations never control this gate.
-            """
-            # Compile against this panel's field provenance before scoring.
-            try:
-                proposal.checked(panel)
-            except ContractError as exc:
-                return "structure", str(exc)
-
-            return None, None
-
-        if pool is None:
-            # The historic inline path, sequence for sequence: screen a
-            # candidate, back-test it, fold it, move to the next.
-            for ci, proposal in enumerate(proposals):
-                check_cancelled()
-                kind, payload = screen(ci, proposal)
-                if kind is not None:
-                    fold(ci, proposal, kind, payload)
-                    continue
-                try:
-                    factor = proposal.checked(panel)
-                    m = _is_metrics(factor, panel, config)
-                except FactorEvalError as exc:
-                    fold(ci, proposal, "uncomputable", str(exc))
-                    continue
-                fold(ci, proposal, "ok", m)
-                check_cancelled()
-        else:
-            # Same work, same order of provider calls, same fold order --- only
-            # the backtests overlap. Screening still walks the candidates in
-            # order, the survivors go out as ONE
-            # ordered batch, and nothing touches the run state until every
-            # result is back. A dead worker raises straight through.
-            screened = [(ci, p) + screen(ci, p) for ci, p in enumerate(proposals)]
-            live = [(ci, p) for ci, p, kind, _ in screened if kind is None]
-            scored = dict(zip([ci for ci, _ in live],
-                              pool.metrics([p.checked(panel) for _, p in live],
-                                           panel, config)))
-            for ci, proposal, kind, payload in screened:
-                if kind is None:
-                    ok, payload = scored[ci]
-                    kind = "ok" if ok else "uncomputable"
-                fold(ci, proposal, kind, payload)
+            if (comparison["duplicate_of"] is None and gain is not None and gain > 0
+                    and (addition is None or gain > addition["portfolio"]["delta_cagr"])):
+                addition = entry
 
     if best is None:
         raise RuntimeError(
             "no eligible in-sample factor proposal was produced "
-            "(all candidates were rejected, uncomputable, inactive, or had fewer "
+            "(all candidates were rejected, uncomputable, inactive, had an undefined "
+            "objective, or had fewer "
             f"than min_is_days={config.min_is_days} live-exposure bars)"
         )
-    return {"best": best, "history": history}
+    return {"best": addition or best, "history": history, "eligible_addition": addition is not None,
+            "members": scoring.library.members}
 
 
 @configured_contract
@@ -528,7 +466,7 @@ def run_once(config: RunConfig, provider=None, store: Store | None = None,
              log=None, prior_factors: list[dict] | None = None,
              register: bool = True,
              prior_failures: list[dict] | None = None,
-             journal: dict | None = None, sleep=None, pool=None, panel=None) -> dict:
+             journal: dict | None = None, sleep=None, pool=None, panel=None, incumbents=None) -> dict:
     """Run one research date and close an internally-created provider."""
     owns_provider = provider is None
     inner = provider or get_provider(config.provider)
@@ -539,12 +477,13 @@ def run_once(config: RunConfig, provider=None, store: Store | None = None,
     if store is not None and not isinstance(trace_owner, RecordingProvider):
         recorded = RecordingProvider(inner, on_record=store.append_trace)
     try:
-        return _run_once_owned(
-            config, provider=recorded, store=store, log=log,
-            prior_factors=prior_factors, register=register,
-            prior_failures=prior_failures, journal=journal, sleep=sleep,
-            pool=pool, panel=panel,
-        )
+        with store.ownership() if store is not None else nullcontext():
+            return _run_once_owned(
+                config, provider=recorded, store=store, log=log,
+                prior_factors=prior_factors, register=register,
+                prior_failures=prior_failures, journal=journal, sleep=sleep,
+                pool=pool, panel=panel, incumbents=incumbents,
+            )
     finally:
         if owns_provider:
             close_provider(inner)
@@ -555,7 +494,7 @@ def _run_once_owned(config: RunConfig, provider, store: Store | None = None,
                     log=None, prior_factors: list[dict] | None = None,
                     register: bool = True,
                     prior_failures: list[dict] | None = None,
-                    journal: dict | None = None, sleep=None, pool=None, panel=None) -> dict:
+                    journal: dict | None = None, sleep=None, pool=None, panel=None, incumbents=None) -> dict:
     """Full single-date cycle: optimise on IS, validate once on OOS, record.
 
     ``prior_factors`` (earlier PASS factors) and ``prior_failures`` (earlier OOS
@@ -591,9 +530,10 @@ def _run_once_owned(config: RunConfig, provider, store: Store | None = None,
     # provider simply has no totals and this date records no usage row.
     usage0 = getattr(provider, "usage_totals", None)
 
+    shown_journal = journal_as_of(journal, config.is_window()[1])
     opt = optimize(provider, config, panel, log=log, prior_factors=prior_factors,
-                   prior_failures=prior_failures, journal=journal, sleep=sleep,
-                   pool=pool)
+                   prior_failures=prior_failures, journal=shown_journal, sleep=sleep,
+                   pool=pool, incumbents=incumbents)
     best = opt["best"]
 
     n_completions = (len(provider.trace) - n_trace0) if n_trace0 is not None else None
@@ -601,9 +541,11 @@ def _run_once_owned(config: RunConfig, provider, store: Store | None = None,
 
     check_cancelled()
     factor = best.get("checked_factor", best["formula"])
+    trade = Trade(factor, best["expected_sign"], best["holding_period"])
     numerical_rejection = None
     try:
-        windows = evaluate_windows(factor, panel, config)
+        windows = evaluate_windows(factor, panel, config, trade=trade,
+                                   members=opt["members"] if opt["eligible_addition"] else None)
     except FactorEvalError as exc:
         numerical_rejection = str(exc)
         is_start, is_end = config.is_window()
@@ -618,9 +560,24 @@ def _run_once_owned(config: RunConfig, provider, store: Store | None = None,
          {"passed": False, "label": "NUMERICAL_REJECT", "objective": obj,
           "pass_line": config.pass_line, "is_value": _obj.value(best["is_metrics"], obj),
           "oos_value": None, "reasons": [numerical_rejection]})
-    factor_ref = _register_factor(panel, factor, config) if register and numerical_rejection is None else None
-    # the same gate build_messages applied, re-evaluated for the ledger row below
-    shown_journal = journal_as_of(journal, config.research_date)
+    comparison = windows.get("portfolio")
+    admission_reasons = []
+    if not opt["eligible_addition"]:
+        admission_reasons.append("No distinct eligible proposal improved in-sample net portfolio CAGR.")
+    elif numerical_rejection:
+        admission_reasons.append(numerical_rejection)
+    else:
+        combined = verdict(best["portfolio"]["combined_metrics"], comparison["oos_metrics"]["combined"], config)
+        admission_reasons.extend(combined["reasons"])
+        gain = comparison["oos_metrics"]["delta_cagr"]
+        if gain is None or gain <= 0:
+            admission_reasons.append("Frozen candidate did not improve out-of-sample net portfolio CAGR.")
+        if windows["oos_metrics"].get("n_active", 0) < config.min_oos_days:
+            admission_reasons.append("Candidate has insufficient out-of-sample exposure.")
+    admission = {"admitted": not admission_reasons, "reasons": admission_reasons,
+                 "members_before": [member.record() for member in opt["members"]],
+                 "in_sample": best["portfolio"], "frozen_comparison": comparison}
+    factor_ref = _register_factor(panel, factor, config) if register and admission["admitted"] else None
 
     configured_is_start, configured_is_end = config.is_window()
 
@@ -636,6 +593,10 @@ def _run_once_owned(config: RunConfig, provider, store: Store | None = None,
         "rationale": best["rationale"],
         "mechanism": best["mechanism"],
         "expected_sign": best["expected_sign"],
+        "entry": best["entry"],
+        "holding_period": trade.holding_period,
+        "rank_ic": best["rank_ic"],
+        "library_admission": admission,
         "alignment": best.get("alignment", []),
         "objective": obj,
         "pass_line": config.pass_line,
@@ -681,6 +642,7 @@ def _run_once_owned(config: RunConfig, provider, store: Store | None = None,
     }
     record["parameters"] = best["parameters"]
     record["experiment_context"] = {
+        "trade": {"entry": best["entry"], "holding_period": trade.holding_period, "expected_sign": trade.direction},
         "symbols": list(panel.symbols), "asset_class": config.asset_class,
         "data_source": panel.source, "data_version": panel.version,
         "cost_bps": config.cost_bps, "gross": config.gross,
@@ -701,11 +663,16 @@ def _run_once_owned(config: RunConfig, provider, store: Store | None = None,
         factor, panel, scope=ResearchScope(*config.is_window(), phase="IS")
     ).attrs["zora_admission"]
     for output, attempt in zip(record["iterations"], opt["history"]):
-        output["parameters"] = attempt["parameters"]
+        output.update({k: attempt[k] for k in ("mechanism", "rationale", "entry", "holding_period",
+                                               "expected_sign", "parameters", "rank_ic", "portfolio")})
+        if config.candidates_per_round > 1:
+            output["candidate"] = attempt["candidate"]
         output["math_contract"] = attempt["checked_factor"].record()
 
     if log:
         log(f"  -> best {best['formula']}")
+        log("  -> " + ("added to factor library" if admission["admitted"] else
+                       "no library addition: " + " ".join(admission_reasons)))
         log(f"  -> IS {_obj.label(obj)}={_obj.value(windows['is_metrics'], obj):.4f}  "
             f"OOS {_obj.label(obj)}={_obj.value(windows['oos_metrics'], obj):.4f}  "
             f"({len(windows['oos_index'])} bars)  "
@@ -860,6 +827,8 @@ _MAX_PRIOR_FAILURES = 8
 def _win_summary(rec: dict) -> dict:
     """The learning-by-doing context a PASS factor contributes to later dates."""
     return {
+        **{k: rec[k] for k in ("entry", "holding_period", "expected_sign") if k in rec},
+        "library_admitted": (rec.get("library_admission") or {}).get("admitted", False),
         "research_date": rec["research_date"],
         "formula": rec["formula"],
         "parameters": rec.get("parameters", {}),
@@ -922,6 +891,7 @@ def _prior_oos_closed(prior: dict, config: RunConfig, tn: pd.Timestamp) -> bool:
 def _evolve(config: RunConfig, provider, *, store: Store | None = None, log=None,
             prior_seed: list[dict] | None = None,
             fail_seed: list[dict] | None = None,
+            library_seed: list[dict] | None = None,
             skip_dates: frozenset = frozenset(), register: bool = True,
             journal: dict | None = None, sleep=None, pool=None, panel=None) -> list[dict]:
     """Drive T_n over the schedule, carrying PASS factors (and FAILURES) forward.
@@ -939,6 +909,7 @@ def _evolve(config: RunConfig, provider, *, store: Store | None = None, log=None
     """
     records: list[dict] = []
     prior = list(prior_seed or [])
+    library = list(library_seed or [])
     prior_fail = list(fail_seed or [])
     dates = _evolution_dates(config)
     for i, tn in enumerate(dates):
@@ -957,8 +928,10 @@ def _evolve(config: RunConfig, provider, *, store: Store | None = None, log=None
         rec = run_once(_step_config(config, tn, next_tn), provider=provider, store=store,
                        log=log, prior_factors=available or None,
                        prior_failures=available_fail or None, register=register,
-                       journal=journal, sleep=sleep, pool=pool, panel=panel)
+                       journal=journal, sleep=sleep, pool=pool, panel=panel, incumbents=library)
         records.append(rec)
+        if (rec.get("library_admission") or {}).get("admitted"):
+            library.append(_win_summary(rec))
         if rec["verdict"]["passed"]:
             prior.append(_win_summary(rec))
         elif rec["verdict"].get("label") != "NUMERICAL_REJECT":
@@ -1121,7 +1094,10 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
     panel = prepare_panel(config, walk_forward=True, log=log, panel=panel)
     data_version = panel.version
 
-    journal = _journal_snapshot(config, memory_root)
+    prev_manifest = store.read_manifest() if resume else {}
+    # Even an empty recorded journal is binding for the remainder of a walk.
+    journal = (prev_manifest["journal"] if "journal" in prev_manifest
+               else _journal_snapshot(config, memory_root))
 
     existing: list[dict] = []
     prior_seed: list[dict] = []
@@ -1131,8 +1107,9 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
         # The recorded manifest's config must match: resuming with a changed
         # config (max_iters, windows, objective, pass_line, ...) would desync the
         # ledger/trace from what replay expects and silently corrupt it.
-        prev_manifest = store.read_manifest()
         if prev_manifest:
+            if prev_manifest.get("execution_mode") == "single-date":
+                raise ValueError("cannot resume a single-date run as a walk-forward")
             RunConfig.from_recorded_dict(prev_manifest.get("config"))
             if prev_manifest.get("math_policy_hash") != POLICY_HASH:
                 raise ValueError("MATH_POLICY_MISMATCH: cannot resume under a different policy")
@@ -1145,13 +1122,6 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
                 "identity cannot be proven; recover the manifest or start a fresh "
                 "run_name."
             )
-        # Continue with the journal the ORIGINAL run was given, not today's. The
-        # journal grows between sessions, and a resumed date must see exactly what
-        # it would have seen in an unbroken run --- otherwise the second half of a
-        # walk is prompted differently from the first, and the trace stops
-        # regenerating the prompts it was recorded against.
-        if "journal" in prev_manifest:
-            journal = prev_manifest["journal"]
         prev_cfg = prev_manifest.get("config")
         if prev_cfg is not None:
             conflicts = _config_conflicts(prev_cfg, config.to_dict())
@@ -1163,6 +1133,8 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
                     "match the original config or use a new run_name."
                 )
         existing = store.read_factors()
+        if prev_manifest.get("n_factors", 0) > len(existing):
+            raise ValueError("cannot resume: ledger is shorter than the recorded manifest")
         # Identity admission precedes even orphan-trace cleanup or a manifest
         # rewrite. Reject drift with the original three artifact bytes intact.
         versions = {r.get("data_version") for r in existing}
@@ -1179,8 +1151,8 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
         # off the schedule while their ledger/trace rows stay on disk, desyncing
         # the manifest from them and breaking replay. Require every recorded date
         # to still be on the schedule.
-        schedule = {d.date().isoformat() for d in _evolution_dates(config)}
-        dropped = sorted(skip_dates - schedule)
+        schedule = [d.date().isoformat() for d in _evolution_dates(config)]
+        dropped = sorted(skip_dates.difference(schedule))
         if dropped:
             raise ValueError(
                 f"cannot resume run '{config.run_name}': the new schedule drops "
@@ -1188,6 +1160,12 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
                 "horizon). t_p may only extend a run --- grow it back or use a new "
                 "run_name."
             )
+        if [r["research_date"] for r in existing] != schedule[:len(existing)]:
+            raise ValueError("cannot resume: ledger dates must form an ordered prefix of the schedule")
+        if (len(existing) < len(schedule) and journal and "observations" not in journal
+                and (journal.get("wins") or journal.get("losses"))):
+            raise ValueError("cannot resume: the recorded journal contains only aggregated lessons; "
+                             "start a new run_name to build a point-in-time journal from observations")
         prior_seed = [_win_summary(r) for r in existing if r["verdict"]["passed"]]
         # negative memory must survive a resume too, so continued dates still see
         # the earlier failures they would have seen in an unbroken run.
@@ -1197,10 +1175,10 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
         # that errored out before its ledger row was written) left orphan trace
         # entries after the last recorded date. Cut the trace back to exactly the
         # recorded dates' completions so it stays aligned with the ledger and the
-        # run remains replayable. n_completions is authoritative; fall back to
-        # max_iters for ledgers written before it was recorded.
-        n_keep = sum(r.get("n_completions") or config.max_iters for r in existing)
-        store.truncate_trace(n_keep)
+        # run remains replayable. Each completed round consumes one response.
+        if any(r.get("n_completions", config.max_iters) != config.max_iters for r in existing):
+            raise ValueError("cannot resume: recorded completion count differs from the per-date budget")
+        store.truncate_trace(len(existing) * config.max_iters, verify_completions=True)
         if log and skip_dates:
             log(f"resume: {len(skip_dates)} date(s) already done, continuing")
     else:
@@ -1215,7 +1193,7 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
     provider = UsageMeter(RecordingProvider(inner, on_record=store.append_trace))
 
     manifest = {
-        **(prev_manifest if resume else {}),
+        **prev_manifest,
         "run_name": config.run_name,
         "config": config.to_dict(),
         "provider": inner.name,
@@ -1244,6 +1222,8 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
     try:
         new_records = _evolve(config, provider, store=store, log=log,
                               prior_seed=prior_seed, fail_seed=fail_seed,
+                              library_seed=[_win_summary(r) for r in existing
+                                            if (r.get("library_admission") or {}).get("admitted")],
                               skip_dates=skip_dates, journal=journal, pool=pool, panel=panel)
     finally:
         if pool is not None:
@@ -1252,6 +1232,7 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
 
     manifest["n_factors"] = len(records)
     manifest["n_pass"] = sum(1 for r in records if r["verdict"]["passed"])
+    manifest["n_admitted"] = sum(r["library_admission"]["admitted"] for r in records)
     # whole-run token cost, so a finished run can be priced without re-reading
     # the trace (``None`` when the provider reported no usage at all)
     manifest["usage"] = _usage_total(records)
@@ -1272,12 +1253,15 @@ def _run_walk_forward_owned(config: RunConfig, artifacts_root: str,
 
 # --- replay: reproduce a recorded run from cached LLM outputs (no model call) --
 REPLAY_CORE_KEYS = (
-    "research_date", "formula", "expected_sign",
-    "is_metrics", "oos_metrics", "verdict", "data_version",
+    "research_date", "formula", "expected_sign", "parameters",
+    "entry", "holding_period", "rank_ic", "library_admission", "iterations",
+    "is_start", "is_end", "oos_start", "oos_end", "is_n_bars", "oos_n_bars",
+    "configured_is_start", "configured_is_end", "configured_oos_start", "configured_oos_end",
+    "is_metrics", "oos_metrics", "verdict", "data_version", "math_admission", "is_math_admission",
 )
 
 
-def replay(manifest: dict, trace: list[dict], log=None) -> list[dict]:
+def replay(manifest: dict, trace: list[dict], log=None, *, strict_provenance: bool = False) -> list[dict]:
     """Re-drive the recorded walk-forward from its LLM ``trace`` --- no model call.
 
     Deterministic *given the same data*: with the recorded seed and the same data
@@ -1286,7 +1270,8 @@ def replay(manifest: dict, trace: list[dict], log=None) -> list[dict]:
     a re-read that may hit the network/disk for yfinance/ctx), so if the upstream
     data has drifted since the run, results can differ --- a ``RuntimeWarning`` is
     emitted for any date whose reloaded data version no longer matches the one in
-    the manifest. FactorEngine registration is skipped, so replay stays read-only.
+    the manifest. With ``strict_provenance=True``, a changed prompt hash or data
+    version raises ``ReplayDesyncError``. FactorEngine registration is skipped.
     """
     replay_config = dict(manifest["config"])
     require_contract(replay_config.get("math_contract"))
@@ -1314,14 +1299,15 @@ def replay(manifest: dict, trace: list[dict], log=None) -> list[dict]:
     # sleep=_no_sleep: a recorded transient failure is re-raised instantly from
     # the trace, so there is nothing to back off from --- pausing here would only
     # make a replay of a flaky run slower than the run itself.
+    panel = prepare_panel(cfg, walk_forward=not single_date)
     pool = pool_for(cfg, log=log)
     try:
         if single_date:
             records = [run_once(cfg, provider=provider, store=None, log=log, register=False,
-                                journal=manifest.get("journal"), sleep=_no_sleep, pool=pool)]
+                                journal=manifest.get("journal"), sleep=_no_sleep, pool=pool, panel=panel)]
         else:
             records = _evolve(cfg, provider, store=None, log=log, register=False,
-                              journal=manifest.get("journal"), sleep=_no_sleep, pool=pool)
+                              journal=manifest.get("journal"), sleep=_no_sleep, pool=pool, panel=panel)
     finally:
         if pool is not None:
             pool.close()
@@ -1337,19 +1323,14 @@ def replay(manifest: dict, trace: list[dict], log=None) -> list[dict]:
             "reproduced, so the trace does not align with this config."
         )
 
-    # A faithful replay regenerates byte-identical prompts, so a hash mismatch
-    # means the trace was recorded under a different config/prompt version --- the
-    # cached completions no longer correspond to what would be asked now. Surface
-    # it (a warning, like data drift), without failing: the returned records are
-    # still the recorded ones, only their provenance is suspect.
+    drift = []
     if provider.prompt_mismatches:
-        warnings.warn(
+        drift.append(
             f"replay prompt drift: {len(provider.prompt_mismatches)} call(s) "
             "regenerated a prompt whose hash != the recorded one (first at call "
             f"{provider.prompt_mismatches[0]}); the trace looks recorded under a "
             "different config/prompt version, so replayed results may not match "
-            "the original run.",
-            RuntimeWarning, stacklevel=2,
+            "the original run."
         )
 
     recorded_version = manifest.get("data_version")
@@ -1357,20 +1338,22 @@ def replay(manifest: dict, trace: list[dict], log=None) -> list[dict]:
         drifted = sorted({r["research_date"] for r in records
                           if r["data_version"] != recorded_version})
         if drifted:
-            warnings.warn(
+            drift.append(
                 f"replay data drift: {len(drifted)} date(s) reloaded a data "
                 f"version != the recorded {recorded_version!r} "
                 f"(first: {drifted[0]}); replayed results are NOT guaranteed to "
-                "match the original run.",
-                RuntimeWarning, stacklevel=2,
+                "match the original run."
             )
+    if drift and strict_provenance:
+        raise ReplayDesyncError(" ".join(drift))
+    for message in drift:
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
     return records
 
 
 def _replay_core(rec: dict) -> dict:
     """The provider-independent, deterministic slice of a record for comparison."""
-    keys = REPLAY_CORE_KEYS + (("parameters", "math_admission", "is_math_admission") if "math_admission" in rec else ())
-    return {k: rec.get(k) for k in keys}
+    return {k: rec[k] for k in REPLAY_CORE_KEYS if k in rec}
 
 
 def _deep_eq(a, b) -> bool:

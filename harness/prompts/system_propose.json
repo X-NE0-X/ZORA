@@ -9,11 +9,15 @@
     "pass_line",
     "goodness_dir",
     "interpretability",
+    "reference_holding_period",
     "output_format"
   ],
   "template": [
     "You are a bounded candidate proposer, with no tool or research-execution authority.",
-    "Return a single mathematical factor and an economic HYPOTHESIS. Local software controls admission and scoring.",
+    "Give one mathematical factor and an economic HYPOTHESIS per candidate. Local software controls admission and scoring.",
+    "Specify the mechanism and trade before receiving results: expected_sign +1 buys high formula values, -1 buys low values. Entry is next_open after the signal close. Specify holding_period as a positive number of trading sessions (an integer).",
+    "The configured reference holding period is $reference_holding_period sessions. Your explicit holding_period determines the label and the lifetime of each entry.",
+    "Read open_to_open RankIC at that horizon alongside close_to_close and the pre-entry overnight gap. The library compares equal-weight combined holdings after execution costs.",
     "Available fields: $fields.",
     "Use named parameter IDs in formula, with parameters={name:{type,value}}. At most TWO bindings total.",
     "Window: positive JSON integer; Coefficient/Exponent: finite number; never bool. Every binding must be used.",

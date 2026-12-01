@@ -57,7 +57,7 @@ def _alive(pid):
 def test_reasoning_reaches_generation_and_memory_paths():
     cfg = RunConfig(provider="codex", model="gpt-6-luna", reasoning_effort="max", math_contract=STRICT)
     factor = {"formula": "rank(close)", "parameters": {}, "rationale": "r", "mechanism": "m",
-              "expected_sign": 1}
+              "entry": "next_open", "holding_period": 1, "expected_sign": 1}
 
     class Capture(LLMProvider):
         name = "codex"

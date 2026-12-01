@@ -33,6 +33,12 @@ def test_symbols_all_expands_to_asset_class_universe():
     assert len(_ok(symbols=["all"]).symbols) >= 1
 
 
+@pytest.mark.parametrize("symbols", [["A", " A "], ["A", " "], ["A", 5]])
+def test_invalid_symbol_axes_are_rejected_at_configuration(symbols):
+    with pytest.raises(ValueError, match="symbols"):
+        _ok(symbols=symbols)
+
+
 def test_bare_string_symbols_normalised_to_list():
     # A bare non-'all' string (e.g. `configure --set symbols=AAPL`) must become a
     # list, not slip past validation as a truthy str and later crash in the data
@@ -79,11 +85,23 @@ def test_half_open_windows_rejected():
         oos_start="2021-01-01", oos_end="2021-12-31")
 
 
+@pytest.mark.parametrize("bounds", [
+    {"is_start": "2021-01-01", "is_end": "2022-01-01"},
+    {"is_start": "2020-02-01", "is_end": "2020-01-01"},
+    {"oos_start": "2022-02-01", "oos_end": "2022-01-01"},
+])
+def test_future_training_data_and_inverted_windows_are_rejected(bounds):
+    with pytest.raises(ValueError):
+        RunConfig(research_date="2021-01-01", **bounds)
+
+
 def test_numeric_validation():
     bad = [
         dict(is_years=0), dict(oos_days=0), dict(oos_days=-5),
         dict(max_iters=0), dict(min_is_days=0), dict(min_oos_days=0), dict(cost_bps=-1),
         dict(gross=0), dict(gross=-1), dict(initial_cash=0),
+        dict(gross=float("inf")), dict(cost_bps=float("inf")), dict(initial_cash=float("inf")),
+        dict(retry_backoff=float("inf")), dict(max_iters=1.5), dict(n_jobs=True),
         dict(annualization=0), dict(pass_line=float("nan")),
         dict(pass_line=float("inf")),
         dict(selection_mode="percentile"), dict(top_q=0), dict(top_q=1.1),

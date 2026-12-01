@@ -56,7 +56,7 @@ def _obj(formula, sign=1):
     }
     formula, parameters = formulas.get(formula, (formula, {}))
     return {"formula": formula, "parameters": parameters, "rationale": "reason for " + formula,
-            "mechanism": "the mechanism behind " + formula, "expected_sign": sign}
+            "mechanism": "the mechanism behind " + formula, "entry": "next_open", "holding_period": 1, "expected_sign": sign}
 
 
 def _arr(formulas):

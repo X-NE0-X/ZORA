@@ -23,9 +23,8 @@ The model writes a factor as a **math formula** composed of general operators
 (`rank`, `ts_mean`, `delta`, `ts_corr`, arithmetic, ...). The harness compiles
 the formula to a safe AST (no `eval`, whitelist only), backtests it on real
 OHLCV, feeds the metrics back so the model can refine it on an **in-sample**
-window, and then scores the best formula **once** on a held-out **out-of-sample**
-window. The OOS objective clears the **Pass Line** (and the sign is consistent)
-→ **Pass**.
+window, and then evaluates one frozen candidate on the held-out window.
+The ledger records its standalone Pass/Fail and its separate portfolio-library decision.
 
 ## Strict mathematical admission (only supported contract)
 
@@ -33,11 +32,11 @@ New runs use `math_contract = "strict-math-v2"`. The model is a bounded idea
 proposer. The program owns mathematical admission, evaluation and verdicts.
 `tri_align = false` disables annotations only. Mathematical checks are always enforced.
 
-Candidates have exactly `formula`, `parameters`, `rationale`, `mechanism` and
-`expected_sign`. An example is:
+Each candidate supplies a formula, bindings and a trading hypothesis before seeing results.
+The current wire format requires all seven fields.
 
 ```json
-{"formula":"-rank(delta(close,w))","parameters":{"w":{"type":"Window","value":20}},"rationale":"Recent price changes may reverse when short-lived demand pressure dissipates.","mechanism":"The negative rank of the own-price lag difference expresses a reversal hypothesis.","expected_sign":1}
+{"formula":"-rank(delta(close,w))","parameters":{"w":{"type":"Window","value":20}},"rationale":"Recent price changes may reverse when short-lived demand pressure dissipates.","mechanism":"Temporary selling pressure may unwind over the next five sessions.","expected_sign":1,"entry":"next_open","holding_period":5}
 ```
 
 The whole formula may reference at most two distinct numerical parameter IDs.
@@ -46,6 +45,40 @@ Windows must be positive JSON integers. Anonymous literals, scalar arithmetic,
 unbound parameters, extra/duplicate JSON keys and independent signal mixing are
 rejected before scoring. Parameter IDs are alpha-normalized for expression
 identity without merging different IDs or changing floating-point order.
+
+### Trade feedback and portfolio admission
+
+A close-of-session signal enters at the next open. A positive `expected_sign`
+buys high formula values and a negative sign buys low values. With holding period
+`h`, each new entry remains in the rolling book for `h` trading sessions.
+Every evaluated proposal receives three in-sample, daily cross-sectional Spearman
+RankIC means and their valid-date counts. Each correlation uses the raw formula
+values, so a negative sign declaration predicts a negative tradable RankIC.
+At signal close `t` the returns are
+`close[t+h]/close[t]-1`, the pre-entry gap `open[t+1]/close[t]-1`, and the tradable
+`open[t+h+1]/open[t+1]-1`. The last exit must fall inside the training window.
+Missing or constant cross-sections produce no observation. An unavailable mean
+appears as `n/a` in the feedback.
+
+At each research date the harness freezes earlier library members whose OOS
+results are already known in the same execution context. All sleeves have equal
+weight. For `N` incumbents it compares their average target book with the average
+of all `N+1` books, on the same dates and gross budget. The engine executes the
+combined orders and charges costs on fills. An empty library starts with cash
+at zero return. Exact target books on the same training panel share a cached
+replay across candidates and rounds. Different holdings go through the combined
+comparison even when their ranks are highly correlated.
+
+Among eligible, distinct candidates the largest positive increase in net
+portfolio CAGR earns the single frozen evaluation. Admission requires positive
+incremental net CAGR on that held-out window, enough candidate exposure, and a
+passing combined book under the configured objective. When none qualifies,
+the library receives no addition. If no candidate improves the training
+portfolio, the ordinary objective winner still receives a standalone research
+grade. Each ledger row carries the individual attempts in `iterations` and the
+decision, incumbent trades, costs reflected in combined metrics and reasons in
+`library_admission`. The manifest counts actual additions in `n_admitted`.
+Resume and replay require the recorded `trade_contract` version.
 
 The language allows unary transforms, compatible raw spreads, raw price-family
 ratios, raw-observable correlation/covariance, and exact own-baseline/own-scale
@@ -140,7 +173,7 @@ harness never reaches outside its own tree) and wired in through one seam
 
 ## What you control
 
-- **Objective is a free choice.** Optimise and gate on any of
+- **Objective is a free choice.** Grade standalone and combined books on any of
   `sortino, sharpe, calmar, cagr, ann_return, hit_rate, maxdd, ann_vol,
   avg_turnover` — each knows whether higher is better — and set the **Pass Line**
   to any value. Metrics come from BacktestEngine: excess returns over a pinned 2%
@@ -183,9 +216,9 @@ harness never reaches outside its own tree) and wired in through one seam
     numerical evaluation or scoring and cost no extra model completion.
   - **D2 — mention (warn).** Every field the formula depends on must be named or
     alluded to in the rationale/mechanism.
-  - **D3 — sign (warn).** The realised in-sample IC sign must match the declared
-    `expected_sign`. The IC is strictly point-in-time: the terminal pair whose
-    forward return would land after T_n is dropped.
+  - **D3 (direction warning).** A tradable open-to-open RankIC with absolute
+    magnitude of at least 0.02 warns when its sign conflicts with the declaration.
+    The numeric trade feedback is available with either setting of `tri_align`.
 
   D2/D3 are surfaced, recorded on the ledger row and fed back to the proposer —
   never fatal. Both are deterministic and provider-free. Economic causation remains
@@ -239,20 +272,12 @@ harness never reaches outside its own tree) and wired in through one seam
   before anything on disk is touched — a typo used to delete the previous run's
   ledger *and* its LLM trace. Note that pandas 3 **removed** the old `Y`/`Q`/`M`
   spellings: use `YS`/`QS`/`MS` (period start) or `YE`/`QE`/`ME` (period end).
-- **Worker processes.** `n_jobs` runs the K candidates of one round through
-  separate processes (`--n-jobs`, or **Workers** in the TUI). It parallelises
-  **breadth only** — depth reads the previous round's metrics and each date
-  reads the earlier dates' verdicts, so both are sequential by construction.
-  Proposal completions and ordered state updates stay in the parent. With the default `candidates_per_round = 1` there is one backtest
-  per round and workers have nothing to do. The backtest is ~97% of a round's
-  wall clock, so the speedup tracks the worker count: measured 4.3–4.7× at K=6 on
-  a 10-name, 15-year panel — but only once the pool is *warm*, since each worker
-  pays a few seconds of engine import and numba compilation on its first task, so
-  a one-round run is no faster. `n_jobs = 1` (the default) takes the historic
-  inline path, and above 1 every result is folded back **in candidate order**, so
-  the prompts, the ledger, the trace and the winner are identical either way —
-  `tests/test_parallel.py` records a walk *with* workers and replays it *without*.
-  (Threads were measured and rejected: nothing on the hot path releases the GIL.)
+- **Worker processes.** With multiple candidates per round, `n_jobs` can
+  distribute uncached target books across processes (`--n-jobs`, or **Workers**
+  in the TUI). The parent constructs the standalone and combined targets, reuses
+  the incumbent baseline and folds results back in candidate order. Later rounds
+  read those results, and later research dates read earlier closed verdicts.
+  A breadth of one runs inline, as does the default `n_jobs = 1`.
 - **Paced retries.** A rate limit, a network blip or a CLI crash on one round is
   transient: that round is skipped and the **next round re-asks the same
   question**, which is why a retried search still records exactly one completion
@@ -265,7 +290,7 @@ harness never reaches outside its own tree) and wired in through one seam
 - **Six providers.** `scripted` (offline), `claude`, `openai`, `deepseek`,
   `codex` (ChatGPT-login CLI), `opencode` (CLI). The core imports no vendor SDK;
   each adapter loads lazily only when selected.
-- **Prompts live in JSON.** All 13 LLM prompts are in `harness/prompts/*.json`,
+- **Prompts live in JSON.** The LLM prompts are in `harness/prompts/*.json`,
   editable by hand (see [Editing prompts](#editing-prompts)).
 
 ## Design in one breath
@@ -355,7 +380,6 @@ the backtest/factor engine is the vendored engine under `harness/_vendor/`, so
 install its runtime deps first (this also installs what the test suite needs):
 
 ```bash
-cd harness
 pip install --require-hashes -r requirements.txt
 pip install --no-deps --no-build-isolation -e .
 ```
@@ -383,41 +407,19 @@ python tests/run_tests.py --workers 4   # full offline suite, disjoint shards
 
 ### What the demo actually prints
 
-Verbatim, from `python -m harness.cli run --no-memory` — no `--config`, so this
-is the built-in defaults, which the shipped `run_config.json` mirrors field for
-field (scripted provider, synthetic data, seed 17):
+From the repository root, `python -m harness.cli run --no-memory` evaluates
+eight scripted proposals on synthetic data with seed 17. The search ends with
 
-```
-T_n=2023-01-01  universe=10  objective=Sortino  pass_line=1.0  data=synthetic(vwap=hlc3)@5fa07d71
-  [iter 0] IS Sortino=-1.3749  -delta(close, 5)
-  [iter 1] IS Sortino=-1.6392  -rank(delta(close, 5))
-  [iter 2] IS Sortino=-1.2418  -rank(delta(close, 5)) * rank(ts_std(returns, 20))
-  [iter 3] IS Sortino=-1.2345  -rank(ts_mean(returns, 20))
-  [iter 4] IS Sortino=-2.3943  -rank(delta(close, 5)) * rank(volume / ts_mean(volume, 20))
-  [iter 5] IS Sortino=-1.4839  -rank(decay_linear(returns, 10))
-  [iter 6] IS Sortino=-1.1550  -rank(delta(close, 5)) / rank(ts_std(returns, 20))
-  [iter 7] IS Sortino=-0.9545  -rank(delta(close, 5)) * rank(ts_mean(high - low, 20) / ts_mean(close, 20))
-  -> best -rank(delta(close, 5)) * rank(ts_mean(high - low, 20) / ts_mean(close, 20))
-  -> IS Sortino=-0.9545  OOS Sortino=1.2061  => FAIL
-
-FAIL: -rank(delta(close, 5)) * rank(ts_mean(high - low, 20) / ts_mean(close, 20)) -> artifacts\runs\demo
+```text
+  -> IS Sortino=-0.1848  OOS Sortino=-1.2407  (252 bars)  => FAIL
 ```
 
-Eight rounds, eight **distinct** proposals: the scripted provider's script is
-exactly `max_iters` long on purpose, because a shorter one made the demo re-print
-its last formula five times (the provider holds on its final response), which
-reads like a hung search.
-
-### Why the demo ends FAIL
-
-Synthetic prices do not establish a predictive edge. Clearing an objective's
-OOS Pass Line alone is also insufficient when `require_sign_consistency=true`:
-both IS and OOS must have finite, strictly positive **CAGR**, measured from net
-compounded returns. This evidence rule is independent of the chosen objective.
-A 60% hit rate can still lose money if losses outweigh wins; positive arithmetic
-Sharpe/Sortino can coexist with negative compounded growth under volatility drag.
-Setting the flag to `false` disables only this profitability gate; sample floors,
-exposure and the OOS Pass Line still apply.
+The selected formula is `rank(decay_linear(returns,w))` with `w=20`. The library
+records zero additions. The OOS Sortino falls below the configured
+Pass Line of 1.0. Net CAGR is +0.81% in sample and −4.47% out of sample,
+so the run also fails the requirement for positive growth in both windows.
+`python -m harness.cli replay` reproduces the verdict from the eight cached
+responses.
 
 ### More things to run
 
@@ -478,15 +480,13 @@ done dates and re-seeding the learning context, refusing if the config changed o
 anything that would desync the trace); `--no-memory` keeps the run out of the
 durable journal.
 
-**`replay`** — re-drives the recorded walk from
-`artifacts/runs/<run_name>/llm_trace.jsonl` with **no provider call**, then diffs
-the deterministic slice of every record (`research_date`, `formula`,
-`expected_sign`, `is_metrics`, `oos_metrics`, `verdict`, `data_version`) against
-what was recorded. It **exits 1** if any date fails to reproduce bit-identically,
-if the trace length does not match what the config consumes, if trailing
-completions were never replayed, or if any trace entry has no prompt hash. A
-prompt-hash mismatch or a drifted data version is a `RuntimeWarning`: the records
-may still match, while their provenance is explicitly marked suspect.
+**`replay`** reads the recorded completions from
+`artifacts/runs/<run_name>/llm_trace.jsonl`. It verifies prompt hashes, the data
+version, the selected expression and bindings, mathematical admission, scored
+windows, metrics and verdicts. It exits 1 on a discrepancy, a missing prompt
+hash or a trace length mismatch. The Python API returns recomputed records
+with a warning on prompt or data drift by default. Passing
+`strict_provenance=True` gives library callers the CLI's verification behavior.
 
 **`memory`** — `--list` (one line per archived run), `--archive` (pull the
 current run's ledger in), `--synthesize` (spend ONE model call on a narrative).
@@ -684,7 +684,7 @@ execution additionally requires the complete current schema.
 | `selection_mode` | `"none"` | `none` keeps all non-zero signal weights; `top_q` keeps signed quantiles; `top_k` keeps a fixed K on each signed side. |
 | `top_q` | `0.20` | Fraction selected on each signed side when `selection_mode="top_q"`. |
 | `top_k` | `10` | Number selected on each signed side when `selection_mode="top_k"`; the TUI disables this field for other modes. |
-| `hold_every` | `1` | Number of bars an entry remains in the rolling held book. |
+| `hold_every` | `1` | Reference holding period for proposals and default for scripted generation. Each proposal's explicit `holding_period` determines execution and the RankIC horizon. |
 | `rebalance_every` | `1` | Recompute entries every N bars; intervening bars do not open new positions. |
 | `close_delisted_at_last` | `false` | On the first observed missing Open, causally cash-settle any carried position at the most recent prior Close. It never scans future rows or rewrites a past target; a temporarily missing name may reopen later. |
 
@@ -692,7 +692,7 @@ execution additionally requires the complete current schema.
 
 | field | default | what it does |
 |---|---|---|
-| `objective` | `"sortino"` | Any key in `objective.METRICS`. Optimised in-sample and gated out-of-sample. |
+| `objective` | `"sortino"` | Objective for standalone grading, the fallback selection and the combined book's Pass Line. Library additions compete on incremental net CAGR. |
 | `pass_line` | `1.0` | OOS threshold. May be negative (e.g. a `maxdd` line of `-0.2`); must be finite. |
 | `require_sign_consistency` | `true` | Require finite, strictly positive net CAGR in **both** IS and OOS, independently of the optimisation/Pass-Line objective. Win rate and arithmetic-return ratios alone do not prove compounded profit. |
 | `min_is_days` | `20` | Floor on IS bars **with live exposure** (`n_active`). Candidates below it cannot win optimisation or PASS. |
@@ -881,48 +881,26 @@ factor JSON into the notes as if it were a narrative.)
 
 ### The journal feeds back (`memory = true`, on by default)
 
-The journal is not just a log — it is read back into the proposer prompt. Before
-the first research date a run snapshots the accumulated lessons (deduplicated
-**by formula**, so a mechanism that died four times is one lesson worth four
-times as much, capped at 10 wins / 15 losses) and shows them at every date:
+A run snapshots journal observations before its first research date and saves
+the snapshot in its manifest. For each date the proposer uses only observations
+whose last scored OOS bar falls on or before the end of the current training
+window. An explicit `is_end` also sets this cutoff. Observations with no
+recorded OOS close are omitted.
 
-```
-RESEARCH JOURNAL --- what you have already learned across 3 previous run(s)...
+After applying that cutoff, the harness groups repeats by the checked
+expression, its parameter bindings and the scoring context. It then counts the
+visible runs and selects up to 10 wins and 15 losses. Later results cannot
+displace an earlier lesson, change its repeat count or add a failure reason
+to an earlier prompt. The ledger records how many wins and losses the proposer
+saw in `n_journal_wins` and `n_journal_losses`.
 
-These FAILED in an earlier run --- treat the mechanism as suspect:
-  -rank(delta(close, 5)) x4  (OOS Sortino=-1.2400; OOS Sortino # fails Pass Line (>= #))
-```
-
-**This is point-in-time gated.** A journal lesson is an OOS grade, and a grade
-computable only from bars after T_n is look-ahead no matter which run produced
-it — otherwise the second run of an experiment would be handed, at simulated
-T_n = 2023-01-01, the score a formula earned on the holdout window that *starts*
-there. So a lesson is withheld until its own OOS window has closed by this date's
-T_n, on the **originating** run's `oos_days` (a different experiment may have
-held out 60 business days where this one holds out 300), and a lesson whose close
-date cannot be recovered is withheld: fail safe. It is exactly the rule an
-earlier date's OOS score obeys inside a single walk (`runner._prior_oos_closed`).
-
-What the gate cannot remove is the cost in **independence**: consulting the same
-OOS window across many runs makes the reported Pass rate optimistic (selection
-bias), so a Pass Line cleared after twenty journal-informed runs is weaker
-evidence than a cold one.
-
-Three invariants keep this from eating the crown jewel:
-
-- the snapshot a run was shown is **recorded in its manifest** *unfiltered*, and
-  the gate is applied at **render** time from the date's own T_n — which is
-  deterministic, so `replay` regenerates byte-identical prompts (no prompt-drift
-  warning);
-- the snapshot is taken **once**, before the first date, so every date in a walk
-  sees the same journal — and `--resume` reuses the *recorded* snapshot, not
-  today's, so the second half of a walk is prompted like the first;
-- with `memory = false` (or `--no-memory`) the block is omitted entirely and the
-  prompt is byte-identical to the pre-feature one, so older traces still replay.
-
-The ledger records `n_journal_wins` / `n_journal_losses` per date — counting the
-**gated** view, i.e. what the proposer was actually shown — so you can always tell
-how informed a given decision was.
+Replay and `--resume` reuse the recorded snapshot. Older runs that retained
+only ranked lessons can still be replayed. Extending such a walk requires a
+fresh run because the summary discarded observations needed for historical
+prompts. Setting `memory = false`
+or passing `--no-memory` omits the journal from the prompt. Reusing the same
+OOS periods across experiments still reduces their independence and can make
+the observed pass rate optimistic.
 
 ## What a run leaves on disk
 

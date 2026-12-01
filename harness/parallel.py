@@ -7,6 +7,7 @@ return only deterministic metrics; they never call a model or mutate traces.
 Each worker limits numerical-library threads before bootstrap."""
 from __future__ import annotations
 
+import multiprocessing
 import os
 import pickle
 import shutil
@@ -19,9 +20,8 @@ from concurrent.futures import ProcessPoolExecutor, TimeoutError
 from .cancellation import check_cancelled, current_control
 
 # --- worker side -------------------------------------------------------------
-# Panels are shipped once per pool via a temp file rather than per task: the
-# panel is a few MB, a task is a formula string, and the walk reuses one panel
-# for every date. Keyed by the path so a worker loads it at most once.
+# Share a quote panel by path. The mining loop submits unique executable target
+# books on the IS prefix. Formula-only callers can also submit checked factors.
 _PANEL_CACHE: dict = {}
 _THREAD_LIMITS = None
 _THREAD_ENV = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
@@ -102,7 +102,7 @@ def _load_panel(path: str):
 
 
 def _metrics_task(payload):
-    """Score ONE formula on the in-sample window. Runs in a worker process.
+    """Score one target book or formula on the in-sample window in a worker.
 
     Returns ``(True, metrics)`` or ``(False, message)`` for the one failure the
     caller treats as data rather than as a crash --- an uncomputable formula,
@@ -151,6 +151,7 @@ class CandidatePool:
     def _executor(self) -> ProcessPoolExecutor:
         if self._ex is None:
             self._ex = ProcessPoolExecutor(max_workers=self.n_workers,
+                                           mp_context=multiprocessing.get_context("spawn"),
                                            initializer=_worker_init)
         return self._ex
 
@@ -205,12 +206,11 @@ class CandidatePool:
         return path
 
     def metrics(self, formulas, panel, config) -> list[tuple[bool, object]]:
-        """In-sample metrics for each formula, **in the order given**.
+        """In-sample metrics for each target book or checked formula, in input order.
 
         One ``(ok, payload)`` per input: ``(True, metrics)``, or ``(False, msg)``
-        for a formula the evaluator could not compute. Order is guaranteed by
-        ``executor.map`` (submission order, not completion order) and the caller
-        depends on it --- see the module docstring.
+        for an input the evaluator could not compute. The caller consumes
+        futures in submission order.
 
         A dead worker raises ``BrokenProcessPool`` straight through: the pool is
         all-or-nothing, and quietly re-running the batch inline would make a run
@@ -242,11 +242,8 @@ class CandidatePool:
 def pool_for(config, log=None) -> CandidatePool | None:
     """The pool this config asks for, or ``None`` for the inline path.
 
-    ``None`` whenever parallelism cannot pay: ``n_jobs == 1`` (the default, which
-    runs the historic inline code byte for byte), or a breadth of 1, where a
-    round holds a single backtest and there is nothing to overlap. More workers
-    than candidates is capped rather than honoured --- the extra processes would
-    each pay the multi-second engine import to then sit idle.
+    Single-candidate rounds and the default ``n_jobs == 1`` run inline.
+    For multiple candidates the proposal breadth caps the worker count.
     """
     n_jobs = max(1, int(getattr(config, "n_jobs", 1) or 1))
     k = max(1, int(getattr(config, "candidates_per_round", 1) or 1))
@@ -254,8 +251,7 @@ def pool_for(config, log=None) -> CandidatePool | None:
         return None
     if k == 1:
         if log:
-            log(f"n_jobs={n_jobs} ignored: candidates_per_round=1 leaves one "
-                "backtest per round to run. Raise breadth (K) to use workers.")
+            log(f"n_jobs={n_jobs} ignored: candidates_per_round=1 runs inline.")
         return None
     workers = min(n_jobs, k)
     if log:

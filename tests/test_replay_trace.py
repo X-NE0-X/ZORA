@@ -18,6 +18,13 @@ from harness.store import Store
 SYMS = ["A", "B", "C", "D", "E", "F"]
 
 
+def test_replay_detects_missing_admission_and_changed_window_in_either_direction():
+    original = {"math_admission": {"valid_cells": 42}, "oos_end": "2022-01-12"}
+    edited = {"oos_end": "2022-01-11"}
+    assert cli._diff_core(original, edited) == ["math_admission", "oos_end"]
+    assert cli._diff_core(edited, original) == ["math_admission", "oos_end"]
+
+
 def _cfg(**kw):
     base = dict(
         symbols=SYMS, data_source="synthetic",
@@ -151,14 +158,24 @@ def test_cli_replay_reports_reproducible(capsys=None):
         assert code == 0, "a freshly recorded run must replay reproducibly"
 
 
-def test_cli_hashless_trace_fails_without_bit_identical_claim():
+@pytest.mark.parametrize("change, message", [("missing", "no prompt_hash"),
+                                             ("changed", "prompt drift"),
+                                             ("data_version", "data drift")])
+def test_cli_rejects_unverified_replay_provenance(change, message):
     with tempfile.TemporaryDirectory() as root:
         cfg = _cfg(run_name="test_cli_hashless", max_iters=1,
                    t_p="2021-01-01")
         run_walk_forward(cfg, artifacts_root=root)
         store = Store(root, cfg.run_name)
         trace = store.read_trace()
-        trace[0].pop("prompt_hash", None)
+        if change == "missing":
+            trace[0].pop("prompt_hash")
+        elif change == "changed":
+            trace[0]["prompt_hash"] = hash_prompt("different prompt", [])
+        else:
+            manifest = store.read_manifest()
+            manifest["data_version"] = "different dataset"
+            store.write_manifest(manifest)
         payload = "".join(json.dumps(entry) + "\n" for entry in trace).encode("utf-8")
         store._atomic_write(store.trace_path, payload)
 
@@ -171,7 +188,7 @@ def test_cli_hashless_trace_fails_without_bit_identical_claim():
         finally:
             cli._ARTIFACTS = prev
         assert code == 1
-        assert "no prompt_hash" in buf.getvalue()
+        assert message in buf.getvalue()
         assert "reproduced bit-identically" not in buf.getvalue()
 
 

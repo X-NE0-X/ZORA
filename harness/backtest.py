@@ -64,11 +64,17 @@ def run_backtest(
     1.0 while the report still described the un-clamped panel, i.e. raising
     ``gross`` moved ``avg_turnover`` and ``avg_gross`` without moving a trade.
     """
+    targets = target_weights(signal, panel, gross, weight_config)
+    return replay_weights(targets, panel, cost_bps, gross, initial_cash, close_delisted_at_last)
+
+
+def target_weights(signal, panel, gross, weight_config, direction=1) -> pd.DataFrame:
+    """Build executable next-open targets once, including selection and cohort holding."""
     dates = panel.dates
     from .factor.checked_evaluate import require_validated_signal
     require_validated_signal(signal)
     # Unit-gross strength: the ``gross`` budget belongs to Position, below.
-    strength = signal_to_positions(signal, 1.0)
+    strength = signal_to_positions(signal, 1.0) * direction
     strength = strength.reindex(index=dates, columns=panel.symbols)
 
     # infra signal->position stage: Position builds the target-weight
@@ -80,8 +86,12 @@ def run_backtest(
 
     # BacktestEngine executes row t at OPEN[t]; lag one bar so the target for t uses
     # only information available at close t-1 (no look-ahead).
-    weight_panel = weights.shift(1).fillna(0.0)
+    return weights.shift(1).fillna(0.0)
 
+
+def replay_weights(weight_panel, panel, cost_bps, gross, initial_cash, close_delisted_at_last) -> dict:
+    """Execute a complete pre-lagged target book. Opposing trades net before fills."""
+    dates = panel.dates
     res = infra_engine.run_vbt(
         panel.test_data, weight_panel, cost_bps=cost_bps, initial_cash=initial_cash,
         max_gross_exposure=gross,

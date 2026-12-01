@@ -27,7 +27,7 @@ SYMS = ["A", "B", "C", "D", "E"]
 def _obj(formula, sign=1):
     formula = formula.replace("delta(close, 5)", "delta(close,w)")
     return {"formula": formula, "parameters": {"w": {"type": "Window", "value": 5}}, "rationale": "reason for " + formula,
-            "mechanism": "the mechanism behind " + formula, "expected_sign": sign}
+            "mechanism": "the mechanism behind " + formula, "entry": "next_open", "holding_period": 1, "expected_sign": sign}
 
 
 def _cfg(**kw):

@@ -13,7 +13,7 @@ from harness.runner import optimize
 
 SYMS = ["A", "B", "C", "D", "E", "F"]
 GOOD = json.dumps({"formula": "-delta(close,w)", "parameters": {"w": {"type": "Window", "value": 5}}, "rationale": "reversal",
-                   "mechanism": "overreaction reverts", "expected_sign": -1})
+                   "mechanism": "overreaction reverts", "entry": "next_open", "holding_period": 1, "expected_sign": -1})
 
 
 class _FlakyProvider(LLMProvider):

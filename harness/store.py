@@ -230,51 +230,39 @@ class Store:
     def append_factor(self, record: dict) -> None:
         self._append_line(self.ledger_path, record)
 
-    def read_factors(self) -> list[dict]:
-        if not os.path.exists(self.ledger_path):
-            return []
+    @staticmethod
+    def _read_rows(path: str, kind: str, required_prefix: int = 0) -> list[dict]:
         out = []
-        with open(self.ledger_path, encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError as exc:
-                    # one corrupt/truncated line (e.g. an interrupted append)
-                    # must not sink the whole ledger --- skip it and warn.
-                    warnings.warn(
-                        f"skipping unreadable ledger line {lineno} in "
-                        f"{self.ledger_path}: {exc}",
-                        RuntimeWarning, stacklevel=2,
-                    )
+        if os.path.exists(path):
+            with open(path, "rb") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line.decode("utf-8"))
+                        if not isinstance(row, dict):
+                            raise ValueError("expected a JSON object")
+                        out.append(row)
+                    except ValueError as exc:
+                        if len(out) < required_prefix:
+                            raise ValueError(f"cannot resume: unreadable {kind} line {lineno}") from exc
+                        warnings.warn(f"skipping unreadable {kind} line {lineno} in {path}: {exc}",
+                                      RuntimeWarning, stacklevel=2)
+        if len(out) < required_prefix:
+            raise ValueError(f"cannot resume: {kind} has {len(out)} entries, expected at least {required_prefix}")
         return out
+
+    def read_factors(self) -> list[dict]:
+        return self._read_rows(self.ledger_path, "ledger")
 
     def append_trace(self, entry: dict) -> None:
         """Append one LLM-completion trace entry (for replay); written live."""
         self._append_line_atomic(self.trace_path, entry)
 
     def read_trace(self) -> list[dict]:
-        if not os.path.exists(self.trace_path):
-            return []
-        out = []
-        with open(self.trace_path, encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except json.JSONDecodeError as exc:
-                    warnings.warn(
-                        f"skipping unreadable trace line {lineno} in "
-                        f"{self.trace_path}: {exc}",
-                        RuntimeWarning, stacklevel=2,
-                    )
-        return out
+        return self._read_rows(self.trace_path, "trace")
 
-    def truncate_trace(self, n: int) -> None:
+    def truncate_trace(self, n: int, *, verify_completions: bool = False) -> None:
         """Keep only the first ``n`` trace entries; drop everything after.
 
         Used on resume to discard *orphan* completions --- entries a date wrote
@@ -288,9 +276,17 @@ class Store:
         """
         if n < 0:
             raise ValueError(f"n must be >= 0, got {n}")
+        needed = n if verify_completions else 0
+        entries = self._read_rows(self.trace_path, "trace", required_prefix=needed)[:n]
+        if verify_completions:
+            for index, entry in enumerate(entries, 1):
+                prompt_hash = entry.get("prompt_hash")
+                if not isinstance(prompt_hash, str) or not prompt_hash.strip():
+                    raise ValueError(f"cannot resume: trace entry {index} has no prompt hash")
+                if not any(isinstance(entry.get(k), str) for k in ("text", "error")):
+                    raise ValueError(f"cannot resume: trace entry {index} has no completion or recorded error")
         if not os.path.exists(self.trace_path):
             return
-        entries = self.read_trace()[:n]
         payload = "".join(
             json.dumps(_redact_obj(entry), ensure_ascii=False) + "\n"
             for entry in entries

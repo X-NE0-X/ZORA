@@ -573,6 +573,7 @@ class BacktestEngineManager:
                                     "calmar_ratio": np.nan,
                                     "sharpe_ratio": np.nan,
                                     "sortino_ratio": np.nan,
+                                    "mean_excess_return": np.nan,
                                     "yield_volatility": np.nan,
                                     "yield_downside_deviation": np.nan,
                                     "var95": np.nan,
@@ -660,17 +661,19 @@ class BacktestEngineManager:
 
             period_rf = (1 + risk_free_rate) ** bar_year_fraction - 1
             excess_returns = period_returns - period_rf
+            mean_excess = float(np.mean(excess_returns))
+            result["mean_excess_return"] = mean_excess
             excess_std = np.std(excess_returns, ddof = 1)
             annualizer = np.sqrt(periods_per_year)
 
             if excess_std > 0:
-                result["sharpe_ratio"] = float(np.mean(excess_returns) / excess_std * annualizer)
+                result["sharpe_ratio"] = float(mean_excess / excess_std * annualizer)
 
             downside_returns = np.minimum(excess_returns, 0)
             downside_std = float(np.sqrt(np.mean(np.square(downside_returns))))
 
             if downside_std > 0:
-                result["sortino_ratio"] = float(np.mean(excess_returns) / downside_std * annualizer)
+                result["sortino_ratio"] = float(mean_excess / downside_std * annualizer)
 
             result["yield_volatility"] = float(np.std(period_returns, ddof = 1) * annualizer)
             result["yield_downside_deviation"] = float(np.sqrt(np.mean(np.square(np.minimum(period_returns, 0)))) * annualizer)

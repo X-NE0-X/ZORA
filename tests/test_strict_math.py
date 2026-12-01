@@ -87,7 +87,7 @@ def test_checked_ir_tamper_detection():
 @pytest.mark.parametrize("change", [{"expected_sign": True}, {"expected_sign": 1.9},
                                     {"rationale": {}}, {"extra": 1}])
 def test_strict_json_schema(change):
-    obj = dict(formula="rank(close)", parameters={}, rationale="hypothesis", mechanism="driver", expected_sign=1)
+    obj = dict(formula="rank(close)", parameters={}, rationale="hypothesis", mechanism="driver", expected_sign=1, entry="next_open", holding_period=1)
     obj.update(change)
     with pytest.raises(ProposalError):
         parse_proposal(json.dumps(obj))
@@ -122,7 +122,7 @@ def test_static_reject_never_scores_even_when_alignment_off(monkeypatch):
     import harness.runner as runner
     from harness.providers.scripted import ScriptedProvider
     cfg = RunConfig(math_contract=STRICT, research_date="2021-12-31", data_start="2020-01-01", data_end="2022-12-31", is_years=1, max_iters=1, tri_align=False, memory=False)
-    bad = {"formula": "rank(close)+rank(volume)", "parameters": {}, "rationale": "hypothesis", "mechanism": "driver", "expected_sign": 1}
+    bad = {"formula": "rank(close)+rank(volume)", "parameters": {}, "rationale": "hypothesis", "mechanism": "driver", "entry": "next_open", "holding_period": 1, "expected_sign": 1}
     calls = []
     monkeypatch.setattr(runner, "_is_metrics", lambda *a: calls.append(a))
     with pytest.raises(RuntimeError, match="no eligible"):
@@ -144,7 +144,7 @@ def test_admission_uses_only_the_proposal_completion(monkeypatch):
     cfg = RunConfig(math_contract=STRICT, max_iters=1,
                     research_date="2021-12-31", is_years=1, memory=False)
     candidate = {"formula": "rank(close)", "parameters": {}, "rationale": "hypothesis",
-                 "mechanism": "driver", "expected_sign": 1}
+                 "mechanism": "driver", "entry": "next_open", "holding_period": 1, "expected_sign": 1}
     provider = RecordingProvider(ScriptedProvider([json.dumps(candidate)]))
     assert not hasattr(runner, "judge_screen")
     monkeypatch.setattr(runner, "_is_metrics", lambda *a, **k: {
@@ -256,7 +256,7 @@ def test_numeric_reject_never_calls_backtest(monkeypatch):
     from harness.providers.scripted import ScriptedProvider
     cfg = RunConfig(math_contract=STRICT, research_date="2021-12-31", is_years=1, max_iters=1, tri_align=False, memory=False)
     idea = {"formula": "rank(close**p)", "parameters": {"p": {"type": "Exponent", "value": 200}},
-            "rationale": "hypothesis", "mechanism": "driver", "expected_sign": 1}
+            "rationale": "hypothesis", "mechanism": "driver", "entry": "next_open", "holding_period": 1, "expected_sign": 1}
     calls = []
     monkeypatch.setattr(runner, "run_backtest", lambda *a, **kw: calls.append(a))
     with pytest.raises(RuntimeError, match="no eligible"):
@@ -271,7 +271,7 @@ def test_oos_numeric_reject_does_not_reask_or_register(monkeypatch):
     data.fields["close"].loc["2022-01-01":] = 1e308
     cfg = RunConfig(math_contract=STRICT, research_date="2021-12-31", is_years=1, max_iters=1, tri_align=False, memory=False)
     idea = {"formula": "rank(close**p)", "parameters": {"p": {"type": "Exponent", "value": 2}},
-            "rationale": "hypothesis", "mechanism": "driver", "expected_sign": 1}
+            "rationale": "hypothesis", "mechanism": "driver", "entry": "next_open", "holding_period": 1, "expected_sign": 1}
     provider = ScriptedProvider([json.dumps(idea)])
     monkeypatch.setattr(runner, "load_panel", lambda *a, **kw: data)
     calls = []
@@ -348,8 +348,8 @@ def test_oos_missingness_and_overflow_do_not_change_actual_is_selection():
     changed.fields["volume"].loc["2022-01-01":] = np.nan
     cfg = RunConfig(math_contract=STRICT, research_date="2021-12-31", is_years=1, max_iters=1, candidates_per_round=2, tri_align=False, memory=False)
     candidates = [{"formula": "rank(close**p)", "parameters": {"p": {"type": "Exponent", "value": 2}},
-                   "rationale": "hypothesis", "mechanism": "driver", "expected_sign": 1},
-                  {"formula": "rank(volume)", "parameters": {}, "rationale": "hypothesis", "mechanism": "driver", "expected_sign": 1}]
+                   "rationale": "hypothesis", "mechanism": "driver", "entry": "next_open", "holding_period": 1, "expected_sign": 1},
+                  {"formula": "rank(volume)", "parameters": {}, "rationale": "hypothesis", "mechanism": "driver", "entry": "next_open", "holding_period": 1, "expected_sign": 1}]
     script = [json.dumps({"candidates": candidates})]
     original = runner.optimize(ScriptedProvider(script), cfg, data, sleep=lambda _: None)
     future_changed = runner.optimize(ScriptedProvider(script), cfg, changed, sleep=lambda _: None)

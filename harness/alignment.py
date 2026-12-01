@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import re
 
+import numpy as np
 import pandas as pd
 
 from .factor.evaluate import evaluate
@@ -112,68 +113,69 @@ _IC_MIN_NAMES = 3        # need >=3 cross-sectional names to form a rank correla
 _IC_EPS = 0.02           # |IC| below this is "no reliable signal", not a contradiction
 
 
-def in_sample_ic(formula: str, panel, config) -> float | None:
-    """Mean cross-sectional Spearman IC of the factor vs the next-period return.
-
-    Strictly point-in-time: a pair (signal at ``t``, forward return over
-    ``t -> t+1``) is used only when BOTH ``t`` and its realised return bar ``t+1``
-    fall on or before ``is_end`` (= T_n). So at the terminal IS date the pair whose
-    forward return lands on the first post-T_n bar is dropped --- D3 never reads a
-    return dated after the research date, keeping this diagnostic (which feeds back
-    into the search) free of any look-ahead, exactly like the rest of the loop.
-    The forward return is ``returns.shift(-1)``, matching the backtest's convention
-    (a factor read at close ``t`` sizes the book for ``t+1``). Returns ``None`` when
-    no IC can be formed (too few names, a constant/degenerate signal, or no dates).
-    """
-    panel = panel.slice(end=config.is_window()[1])
-    signal = evaluate(formula, panel)
-    if not isinstance(signal, pd.DataFrame):
-        return None
-    fwd = panel.fields["returns"].shift(-1)         # fwd[t] = return t -> t+1
-    is_start, is_end = config.is_window()
-    idx = signal.index
-    # keep only dates whose forward-return bar (the NEXT bar) is still within IS,
-    # so the terminal-date pair that would read the first post-T_n return is excluded.
-    fwd_bar = idx.to_series().shift(-1)             # next-bar date for each t (NaT at end)
-    in_is = (idx >= is_start) & (idx <= is_end)
-    fwd_in_is = (fwd_bar <= is_end).to_numpy()      # NaT compares False -> last bar dropped
-    dates = idx[in_is & fwd_in_is]
-    ics: list[float] = []
-    for d in dates:
-        if d not in fwd.index:
-            continue
-        pair = pd.concat([signal.loc[d], fwd.loc[d]], axis=1, keys=["s", "r"]).dropna()
-        if len(pair) < _IC_MIN_NAMES:
-            continue
-        if pair["s"].nunique() < 2 or pair["r"].nunique() < 2:
-            continue                                # constant column -> undefined
-        ic = pair["s"].corr(pair["r"], method="spearman")
-        if ic == ic:                                # skip NaN
-            ics.append(float(ic))
-    if not ics:
-        return None
-    return sum(ics) / len(ics)
+def in_sample_ic(formula, panel, config, holding_period=None) -> float | None:
+    """Mean raw RankIC from next open to exit open, with both fills in sample."""
+    start, end = config.is_window()
+    prefix = panel.slice(end=end)
+    signal = evaluate(formula, prefix)
+    horizon = config.hold_every if holding_period is None else holding_period
+    return trade_rank_ic(signal, prefix, start, end, horizon)["open_to_open"]
 
 
-def check_sign(formula: str, panel, config, expected_sign: int) -> list[str]:
-    """Warn if the realised in-sample IC sign contradicts ``expected_sign``."""
-    ic = in_sample_ic(formula, panel, config)
+def check_sign(formula, panel, config, expected_sign: int, holding_period=None) -> list[str]:
+    return _sign_warning(in_sample_ic(formula, panel, config, holding_period), expected_sign)
+
+
+def _sign_warning(ic, expected_sign: int) -> list[str]:
     if ic is None or abs(ic) < _IC_EPS:
         return []                                   # can't tell / no reliable signal
     if (ic > 0) != (int(expected_sign) > 0):
         return [
-            f"expected_sign={int(expected_sign):+d} but in-sample IC={ic:.4f}: the "
+            f"expected_sign={int(expected_sign):+d} but in-sample open-to-open RankIC={ic:.4f}: the "
             "data's factor->forward-return direction contradicts the stated sign "
             "(possible post-hoc story)"
         ]
     return []
 
 
+def trade_rank_ic(signal, panel, start, end, holding_period: int) -> dict:
+    """Raw formula ranks against three returns with a common, fully observed exit clock."""
+    close = panel.fields["close"].loc[:end]
+    open_ = panel.fields["open"].loc[:end]
+    labels = ("close_to_close", "pre_entry_overnight", "open_to_open")
+    counts = dict.fromkeys(labels, 0)
+    result = {**dict.fromkeys(labels), "n_dates": 0, "valid_dates": counts}
+    if holding_period >= len(open_) - 1:
+        return result
+    entry = open_.shift(-1)
+    exit_open = open_.shift(-(holding_period + 1))
+    exit_close = close.shift(-holding_period)
+    s = signal.loc[start:open_.index[-holding_period-2]]
+    prices = [frame.reindex(s.index) for frame in (close, entry, exit_close, exit_open)]
+    c, e, xc, xo = prices
+    valid = np.isfinite(s)
+    for price in prices:
+        valid &= np.isfinite(price) & price.gt(0)
+    s_rank = s.where(valid).rank(axis=1)
+    enough = valid.sum(axis=1).ge(_IC_MIN_NAMES)
+    for name, returns in zip(labels, (xc / c - 1, e / c - 1, xo / e - 1)):
+        ranked = returns.where(valid).rank(axis=1)
+        daily = s_rank.corrwith(ranked, axis=1).where(enough).dropna()
+        counts[name] = len(daily)
+        result[name] = float(daily.mean()) if len(daily) else None
+    result["n_dates"] = counts["open_to_open"]
+    return result
+
+
 # --- orchestration ----------------------------------------------------------
-def soft_warnings(proposal, panel, config) -> list[str]:
+def soft_warnings(proposal, panel, config, diagnostics=None) -> list[str]:
     """All non-fatal (warn) alignment findings for a computable candidate: D2 + D3."""
     factor = proposal.checked(panel)
     out = check_field_mentions(factor, proposal.rationale,
                                proposal.mechanism, panel)
-    out += check_sign(factor, panel, config, proposal.expected_sign)
+    if diagnostics is None:
+        start, end = config.is_window()
+        prefix = panel.slice(end=end)
+        diagnostics = trade_rank_ic(evaluate(factor, prefix), prefix, start, end, proposal.holding_period)
+    out += _sign_warning(diagnostics["open_to_open"], proposal.expected_sign)
     return out

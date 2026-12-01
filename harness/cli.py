@@ -25,7 +25,7 @@ from .config import FREQUENCIES, RunConfig
 from .parallel import pool_for
 from .providers import get_provider, provider_lifecycle
 from .providers.replay import ReplayDesyncError
-from .runner import (_deep_eq, _journal_snapshot, _replay_core, check_data_coverage,
+from .runner import (_deep_eq, _journal_snapshot, _replay_core, prepare_panel,
                      replay, run_once, run_walk_forward)
 from .store import RunLockedError, Store
 
@@ -153,12 +153,13 @@ def _do_run(args, cfg: RunConfig) -> int:
                 )
                 recs = out["records"]
                 n_pass = sum(1 for r in recs if r["verdict"]["passed"])
-                print(f"\n{len(recs)} factor(s), {n_pass} PASS -> {out['run_dir']}")
+                print(f"\n{len(recs)} factor(s), {n_pass} PASS, "
+                      f"{out['manifest']['n_admitted']} admitted to the library -> {out['run_dir']}")
                 _remember(args, cfg, store)
         return 0
 
     # single research date (M1 path)
-    check_data_coverage(cfg, walk_forward=False, log=_stdout_log)
+    panel = prepare_panel(cfg, walk_forward=False, log=_stdout_log)
     with provider_lifecycle(get_provider(cfg.provider)) as provider:
         store = Store(_ARTIFACTS, cfg.run_name)
         with store.ownership():
@@ -173,13 +174,14 @@ def _do_run(args, cfg: RunConfig) -> int:
             pool = pool_for(cfg, log=_stdout_log)
             try:
                 rec = run_once(cfg, provider=provider, store=store, log=_stdout_log,
-                               journal=journal, pool=pool)
+                               journal=journal, pool=pool, panel=panel)
             finally:
                 if pool is not None:
                     pool.close()
             manifest = store.read_manifest()
             manifest["n_factors"] = 1
             manifest["n_pass"] = int(rec["verdict"]["passed"])
+            manifest["n_admitted"] = int(rec["library_admission"]["admitted"])
             manifest["data_version"] = rec["data_version"]
             store.write_manifest(manifest)
             print(f"\n{rec['verdict']['label']}: {rec['formula']} -> {store.run_dir}")
@@ -283,7 +285,8 @@ def cmd_tui(args) -> int:
 def _diff_core(recorded: dict, replayed: dict) -> list[str]:
     """Keys whose deterministic slice differs between a recorded + replayed rec."""
     a, b = _replay_core(recorded), _replay_core(replayed)
-    return [k for k in a if not _deep_eq(a[k], b[k])]
+    return [k for k in sorted(a.keys() | b.keys())
+            if k not in a or k not in b or not _deep_eq(a[k], b[k])]
 
 
 def cmd_replay(args) -> int:
@@ -301,7 +304,7 @@ def cmd_replay(args) -> int:
     recorded = store.read_factors()
 
     try:
-        replayed = replay(manifest, trace, log=_stdout_log)
+        replayed = replay(manifest, trace, log=_stdout_log, strict_provenance=True)
     except (ReplayDesyncError, ValueError) as exc:
         print(f"replay failed: {exc}")
         return 1
@@ -404,6 +407,7 @@ def cmd_log(args) -> int:
     print(f"data_version: {manifest.get('data_version')}")
     print(f"n_factors   : {manifest.get('n_factors')}")
     print(f"n_pass      : {manifest.get('n_pass')}")
+    print(f"n_admitted  : {manifest.get('n_admitted')}")
     return 0
 
 
@@ -567,6 +571,9 @@ def main(argv=None) -> int:
     except ConfigError as exc:
         print(f"\ninvalid configuration: {exc}")
         return 2
+    except RunLockedError as exc:
+        print(str(exc))
+        return 4
     except promptlib.PromptAssetError as exc:
         # A missing / hand-broken prompt file is a CONFIGURATION fault, not a
         # crash: the README invites editing these assets, so say what is wrong

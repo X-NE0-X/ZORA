@@ -28,12 +28,12 @@ DEFAULT_FORMULAS = [
 ]
 
 
-def _candidate(index):
+def _candidate(index, holding_period=1):
     return {"formula": DEFAULT_FORMULAS[index % len(DEFAULT_FORMULAS)],
             "parameters": {"w": {"type": "Window", "value": 20}},
             "rationale": "Recent movement provides a bounded testable predictive hypothesis about the next return.",
             "mechanism": "Temporary price pressure can persist or unwind; this is an unverified economic hypothesis.",
-            "expected_sign": 1}
+            "expected_sign": 1, "entry": "next_open", "holding_period": holding_period}
 
 
 DEFAULT_SCRIPT = [json.dumps(_candidate(i)) for i in range(len(DEFAULT_FORMULAS))]
@@ -78,8 +78,12 @@ class ScriptedProvider(LLMProvider):
         idx = min(self._i, n - 1)
         text = self.script[idx]
         if self._default_script:
-            count = (structured_schema or {}).get("properties", {}).get("candidates", {}).get("minItems", 1)
-            items = [_candidate(idx+i) for i in range(count)]
+            schema = structured_schema or {}
+            batch = schema.get("properties", {}).get("candidates", {})
+            count = batch.get("minItems", 1)
+            item_schema = batch.get("items", schema)
+            holding = item_schema.get("properties", {}).get("holding_period", {}).get("default", 1)
+            items = [_candidate(idx+i, holding) for i in range(count)]
             text = json.dumps(items[0] if count == 1 else {"candidates": items})
         self._i += 1
 

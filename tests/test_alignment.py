@@ -64,7 +64,7 @@ class _CapturingProvider(LLMProvider):
 
 def _prop(formula, sign=1, rationale="r" * 50, mechanism="m" * 50):
     return FactorProposal(formula=formula, rationale=rationale,
-                          mechanism=mechanism, expected_sign=sign, raw_text="", parameters=window_bindings(formula))
+                          mechanism=mechanism, expected_sign=sign, entry="next_open", holding_period=1, raw_text="", parameters=window_bindings(formula))
 
 
 # =====================================================================
@@ -164,28 +164,16 @@ def test_d2_defaults_to_the_proxy_when_no_panel_is_supplied():
 # D3 --- realised in-sample IC sign vs expected_sign (warn)
 # =====================================================================
 def _engineered_panel(mode: str) -> Panel:
-    """Panel whose forward return is a known function of close's cross-sectional
-    rank, so the factor ``close`` has a CONTROLLED in-sample IC.
-
-      "aligned"      : returns[t] = rank(close[t-1]) -> IC(close, fwd) = +1
-      "alternating"  : rank sign flips each date       -> mean IC ~ 0 (< eps)
-    """
+    """Open[t+2]/open[t+1] follows the known rank of close[t]."""
     dates = pd.bdate_range("2019-01-01", periods=80)
     rng = np.random.default_rng(1)
-    close = pd.DataFrame(rng.normal(0.0, 1.0, (len(dates), len(SYMS))),
-                         index=dates, columns=SYMS)
-    ranks = close.rank(axis=1)
-    if mode == "aligned":
-        returns = ranks.shift(1)                       # fwd[t] = rank(close[t])
-    elif mode == "alternating":
-        flip = pd.Series([1 if i % 2 == 0 else -1 for i in range(len(dates))],
-                         index=dates)
-        returns = ranks.mul(flip, axis=0).shift(1)     # sign alternates -> mean~0
-    else:
-        raise ValueError(mode)
+    close = pd.DataFrame(rng.uniform(90, 110, (len(dates), len(SYMS))), index=dates, columns=SYMS)
+    forward = close.rank(axis=1) * 0.001
+    if mode == "alternating":
+        forward = forward.mul(np.where(np.arange(len(dates)) % 2, -1, 1), axis=0)
     fields = {name: close.copy() for name in FIELD_NAMES}
-    fields["close"] = close
-    fields["returns"] = returns
+    fields["open"] = 100 * (1 + forward.shift(2).fillna(0)).cumprod()
+    fields["returns"] = close.pct_change(fill_method=None)
     return Panel(fields=fields, symbols=list(SYMS), source="engineered")
 
 
@@ -227,44 +215,29 @@ def test_d3_none_ic_for_no_cross_sectional_dispersion():
 
 
 def test_d3_is_strictly_point_in_time_at_the_boundary():
-    # A panel that EXTENDS past is_end (has OOS bars), engineered so the forward
-    # return flips sign at the boundary: in-sample targets are +rank(close), OOS
-    # targets are -rank(close). A strictly point-in-time IC uses ONLY the pair
-    # whose forward bar is <= is_end -> IC = +1. If it leaked the terminal pair
-    # (whose forward return is the first OOS bar) or any OOS date, the -1 targets
-    # would drag the mean to 0 or negative. So IC > 0.9 proves the filter works.
-    dates = pd.bdate_range("2020-01-01", periods=8)
-    rng = np.random.default_rng(3)
-    close = pd.DataFrame(rng.normal(0.0, 1.0, (len(dates), len(SYMS))),
-                         index=dates, columns=SYMS)
-    ranks = close.rank(axis=1)
-    is_end = dates[1]                                  # research_date == T_n
-    returns = pd.DataFrame(np.nan, index=dates, columns=SYMS)
-    for i in range(1, len(dates)):
-        sign = 1.0 if dates[i] <= is_end else -1.0     # target bar in IS -> +, OOS -> -
-        returns.iloc[i] = sign * ranks.iloc[i - 1].to_numpy()
-    fields = {name: close.copy() for name in FIELD_NAMES}
-    fields["close"], fields["returns"] = close, returns
-    panel = Panel(fields=fields, symbols=list(SYMS), source="eng-oos")
-    cfg = RunConfig(symbols=SYMS, data_source="synthetic",
-                    research_date=str(is_end.date()), is_years=5,
-                    run_name="d3_boundary", logging=False)
+    panel = _engineered_panel("aligned")
+    dates = panel.dates
+    cfg = RunConfig(symbols=SYMS, is_start=str(dates[0].date()), is_end=str(dates[2].date()),
+                    research_date=str(dates[2].date()))
+    # Only the first signal has both entry and exit inside the three-bar window.
     ic = alignment.in_sample_ic("close", panel, cfg)
-    assert ic is not None and ic > 0.9, \
-        "D3 must exclude the terminal-date pair (first OOS return) and all OOS dates"
+    assert ic is not None and ic > 0.99
+    panel.fields["open"].loc[dates[3]:] = 1
+    assert alignment.in_sample_ic("close", panel, cfg) == ic
+    assert alignment.in_sample_ic("close", panel, cfg, holding_period=2) is None
 
 
 # =====================================================================
 # runner wiring --- D1 rejects into negatives; D2/D3 attach as warnings
 # =====================================================================
 _NONMONO = (
-    '{"formula": "rank(close) - rank(volume)", "rationale": "Buy cheap high-volume names, short expensive thin ones.", "mechanism": "Liquidity-demand premium: price level vs trading volume.", "expected_sign": 1, "parameters": {}}'
+    '{"formula": "rank(close) - rank(volume)", "rationale": "Buy cheap high-volume names, short expensive thin ones.", "mechanism": "Liquidity-demand premium: price level vs trading volume.", "entry": "next_open", "holding_period": 1, "expected_sign": 1, "parameters": {}}'
 )
 _MONO = (
-    '{"formula": "-delta(close,w5)", "rationale": "Short-term price reversal over five days.", "mechanism": "Overreaction to recent price moves mean-reverts.", "expected_sign": -1, "parameters": {"w5": {"type": "Window", "value": 5}}}'
+    '{"formula": "-delta(close,w5)", "rationale": "Short-term price reversal over five days.", "mechanism": "Overreaction to recent price moves mean-reverts.", "entry": "next_open", "holding_period": 1, "expected_sign": -1, "parameters": {"w5": {"type": "Window", "value": 5}}}'
 )
 _MONO2 = (
-    '{"formula": "-rank(delta(close,w5))", "rationale": "Cross-sectional five-day price reversal, ranked.", "mechanism": "Ranked overreaction to recent price moves reverts.", "expected_sign": -1, "parameters": {"w5": {"type": "Window", "value": 5}}}'
+    '{"formula": "-rank(delta(close,w5))", "rationale": "Cross-sectional five-day price reversal, ranked.", "mechanism": "Ranked overreaction to recent price moves reverts.", "entry": "next_open", "holding_period": 1, "expected_sign": -1, "parameters": {"w5": {"type": "Window", "value": 5}}}'
 )
 
 
@@ -296,7 +269,7 @@ def test_optimize_attaches_d2_warning_to_history():
     # a monomial whose story never names its field is KEPT but flagged (D2 warn)
     cfg = _cfg(tri_align=True, max_iters=2)
     silent_vol = (
-        '{"formula": "rank(volume)", "rationale": "Rank the raw cross-section and take the extremes.", "mechanism": "A generic sort of the universe with no story for the input.", "expected_sign": 1, "parameters": {}}'
+        '{"formula": "rank(volume)", "rationale": "Rank the raw cross-section and take the extremes.", "mechanism": "A generic sort of the universe with no story for the input.", "entry": "next_open", "holding_period": 1, "expected_sign": 1, "parameters": {}}'
     )
     prov = _CapturingProvider([silent_vol, _MONO])
     opt = optimize(prov, cfg, _panel(cfg))

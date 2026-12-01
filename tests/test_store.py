@@ -72,6 +72,21 @@ def test_same_run_name_is_locked_across_processes():
         assert child.returncode == 7, child.stderr
 
 
+def test_single_date_library_write_respects_an_existing_run_owner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from harness.config import RunConfig
+    from harness.runner import run_once
+    from harness.store import RunLockedError
+
+    owner = Store(str(tmp_path), "busy")
+    cfg = RunConfig(run_name="busy", max_iters=1, logging=False)
+    with owner.ownership(), ThreadPoolExecutor(max_workers=1) as pool:
+        contender = pool.submit(run_once, cfg, store=Store(str(tmp_path), "busy"), register=False)
+        assert isinstance(contender.exception(timeout=60), RunLockedError)
+    assert owner.read_factors() == [] and owner.read_trace() == []
+
+
 def test_manifest_and_trace_replace_atomically():
     with tempfile.TemporaryDirectory() as root:
         store = Store(root, "atomic")

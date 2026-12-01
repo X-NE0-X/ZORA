@@ -30,10 +30,9 @@ gated**, on the same rule as an earlier date's OOS score inside one walk
 computable only from bars AFTER T_n is look-ahead whichever run produced it ---
 otherwise the second run of an experiment would be handed, at simulated
 T_n = 2023-01-01, the score a formula earned on the holdout window that *starts*
-there. So every lesson carries ``oos_end``, the date its own run's OOS window
-closed (from THAT run's ``oos_days``, never this one's), and
-``proposer.journal_as_of`` withholds it until T_n reaches that date. A lesson
-whose close date cannot be recovered is withheld: fail safe.
+there. Each observation carries the last OOS bar scored by its originating run.
+``proposer.journal_as_of`` filters by the current IS end before counting repeats,
+ranking lessons or limiting the prompt. It omits observations without a close date.
 
 What the gate cannot remove is the cost in independence: consulting the same OOS
 window across many runs biases the reported Pass rate optimistically.
@@ -51,7 +50,10 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import warnings
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from . import objective as _obj
@@ -124,6 +126,24 @@ def _merge_factors(old: list[dict], new: list[dict]) -> list[dict]:
     return [by_date[k] for k in sorted(by_date)] + loose
 
 
+@contextmanager
+def _journal_write_lock(root: str):
+    """Serialize shared journal updates from different run directories."""
+    os.makedirs(root, exist_ok=True)
+    with open(os.path.join(root, ".journal.lock"), "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            if lock.tell() == 0:
+                lock.write(b"\0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def archive(manifest: dict, factors: list[dict], root: str, *,
             now: str | None = None) -> dict:
     """Write/refresh one ``raw/<run_id>.json`` entry; return the stored entry."""
@@ -134,19 +154,24 @@ def archive(manifest: dict, factors: list[dict], root: str, *,
     os.makedirs(raw_dir(root), exist_ok=True)
     path = os.path.join(raw_dir(root), rid + ".json")
 
-    prev = _read_json(path) or {}
-    entry = {
-        "run_id": rid,
-        "run_name": manifest.get("run_name"),
-        # A hand-written line about what this run was for / what it showed. The
-        # only field a human is meant to edit; carried forward on every refresh.
-        "note": prev.get("note", ""),
-        "first_archived": prev.get("first_archived", stamp),
-        "last_archived": stamp,
-        "manifest": manifest,
-        "factors": _merge_factors(prev.get("factors") or [], factors),
-    }
-    _write_json(path, entry)
+    with _journal_write_lock(root):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                prev = json.load(fh)
+        except FileNotFoundError:
+            prev = {}
+        if not isinstance(prev, dict):
+            raise ValueError(f"invalid journal entry: {path}")
+        entry = {
+            "run_id": rid,
+            "run_name": manifest.get("run_name"),
+            "note": prev.get("note", ""),
+            "first_archived": prev.get("first_archived", stamp),
+            "last_archived": stamp,
+            "manifest": manifest,
+            "factors": _merge_factors(prev.get("factors") or [], factors),
+        }
+        _write_json(path, entry)
     return entry
 
 
@@ -157,11 +182,12 @@ def archive_store(store, root: str, *, now: str | None = None) -> dict | None:
     --- no manifest or an empty ledger --- so a caller can archive
     unconditionally after a run without special-casing failures.
     """
-    manifest = store.read_manifest()
-    factors = store.read_factors()
-    if not manifest or not factors:
-        return None
-    return archive(manifest, factors, root, now=now)
+    with store.ownership():
+        manifest = store.read_manifest()
+        factors = store.read_factors()
+        if not manifest or not factors:
+            return None
+        return archive(manifest, factors, root, now=now)
 
 
 def _read_json(path: str) -> dict | None:
@@ -169,8 +195,9 @@ def _read_json(path: str) -> dict | None:
         return None
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (json.JSONDecodeError, OSError):
+            value = json.load(fh)
+            return value if isinstance(value, dict) else None
+    except (ValueError, OSError):
         return None
 
 
@@ -182,10 +209,16 @@ def _write_atomic(path: str, text: str) -> None:
     next archive would silently start the entry over and lose both.
     """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _write_json(path: str, obj: dict) -> None:
@@ -402,17 +435,12 @@ def lessons(root: str, *, max_wins: int = _MAX_JOURNAL_WINS,
     ``None`` when the journal has nothing to say, so a caller can drop the block
     entirely rather than render an empty one.
 
-    Every lesson carries ``oos_end`` --- the date the LAST of its occurrences
-    became knowable, on that occurrence's own run's clock. Nothing is filtered
-    here: this snapshot is taken once per run and recorded verbatim in the
-    manifest, and the point-in-time gate is applied per research date at render
-    time (``proposer.journal_as_of``). Keeping the two apart is what lets a
-    journal-informed run replay bit-for-bit.
+    The manifest freezes individual observations as well as the all-date
+    summary. A historical view filters observations by their recorded OOS
+    close before combining repeats, counting runs or limiting either list.
     """
-    wins: dict[str, dict] = {}
-    losses: dict[str, dict] = {}
-    current_entries = _current_entries(root)
-    for entry, rec in _all_factors(current_entries):
+    observations = []
+    for entry, rec in _all_factors(_current_entries(root)):
         # A frozen OOS numerical failure is terminal evidence, never a
         # generation/repair lesson. Keep its archived record, omit feedback.
         if (rec.get("verdict") or {}).get("label") == "NUMERICAL_REJECT":
@@ -425,28 +453,49 @@ def lessons(root: str, *, max_wins: int = _MAX_JOURNAL_WINS,
         except ContractError:
             continue
         context = evidence_context(entry, rec)
-        identity = _digest([checked.record()["expression_hash"], context], size=32)
-        oos_end = _factor_oos_end(rec)
-        bucket = wins if _passed(rec) else losses
-        seen = bucket.setdefault(identity, {
+        expression_hash = checked.record()["expression_hash"]
+        observations.append({
+            **{k: rec[k] for k in ("entry", "holding_period", "expected_sign") if k in rec},
+            "library_admitted": (rec.get("library_admission") or {}).get("admitted", False),
+            "identity": _digest([expression_hash, context], size=32),
+            "passed": _passed(rec),
             "formula": formula, "parameters": checked.bindings(),
-            "expression_hash": checked.record()["expression_hash"],
+            "expression_hash": expression_hash,
             "experiment_context": context, "objective": context["objective"],
             "oos_value": _oos(rec), "research_date": rec.get("research_date"),
-            "oos_end": oos_end,
-            "run_id": entry.get("run_id"), "n_seen": 0, "modes": [],
+            "oos_end": _factor_oos_end(rec), "run_id": entry.get("run_id"),
+            "modes": [_reason_class(reason) for reason in _reason_list(rec)],
         })
+    if not observations:
+        return None
+    return {**summarize_lessons(observations, max_wins, max_losses),
+            "observations": observations, "max_wins": max_wins, "max_losses": max_losses}
+
+
+def summarize_lessons(observations, max_wins: int, max_losses: int) -> dict:
+    """Group and rank exactly the observations available to this view."""
+    wins: dict[str, dict] = {}
+    losses: dict[str, dict] = {}
+    runs = set()
+    library = []
+    for row in observations:
+        if row.get("library_admitted"):
+            library.append(row)
+        runs.add(row["run_id"])
+        bucket = wins if row["passed"] else losses
+        identity = row["identity"]
+        if identity not in bucket:
+            bucket[identity] = {k: v for k, v in row.items() if k not in ("identity", "passed")}
+            bucket[identity].update(n_seen=0, modes=[])
+        seen = bucket[identity]
         seen["n_seen"] += 1
-        seen["oos_end"] = _merge_oos_end(seen["oos_end"], oos_end)
+        seen["oos_end"] = _merge_oos_end(seen["oos_end"], row["oos_end"])
         # keep the most recent occurrence as the representative row
-        if str(rec.get("research_date") or "") >= str(seen["research_date"] or ""):
-            seen["formula"] = formula
-            seen["parameters"] = checked.bindings()
-            seen["oos_value"] = _oos(rec)
-            seen["research_date"] = rec.get("research_date")
-            seen["run_id"] = entry.get("run_id")
+        if str(row["research_date"] or "") >= str(seen["research_date"] or ""):
+            for key in ("formula", "parameters", "oos_value", "research_date", "run_id"):
+                seen[key] = row[key]
         if bucket is losses:
-            for mode in (_reason_class(r) for r in _reason_list(rec)):
+            for mode in row["modes"]:
                 if mode not in seen["modes"]:
                     seen["modes"].append(mode)
 
@@ -455,10 +504,8 @@ def lessons(root: str, *, max_wins: int = _MAX_JOURNAL_WINS,
                       reverse=True)[:max_wins]
     top_losses = sorted(losses.values(),
                         key=lambda l: (-l["n_seen"], l["formula"]))[:max_losses]
-    if not top_wins and not top_losses:
-        return None
-    return {"wins": top_wins, "losses": top_losses,
-            "n_runs": len(current_entries)}
+    return {"wins": top_wins, "losses": top_losses, "library": library,
+            "n_runs": len(runs)}
 
 
 # --- render ------------------------------------------------------------------
@@ -652,9 +699,10 @@ def read_synthesis(root: str) -> dict | None:
 
 def rebuild(root: str) -> str:
     """Regenerate ``ResearchNotes.md`` from ``raw/``; return the file path."""
-    entries = load_entries(root)
     path = notes_path(root)
-    _write_atomic(path, render_notes(entries, read_synthesis(root)))
+    with _journal_write_lock(root):
+        entries = load_entries(root)
+        _write_atomic(path, render_notes(entries, read_synthesis(root)))
     return path
 
 
@@ -670,7 +718,9 @@ def remember(store, root: str, *, now: str | None = None) -> dict | None:
         if entry is not None:
             rebuild(root)
         return entry
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        warnings.warn(f"could not update the research journal: {exc}", RuntimeWarning,
+                      stacklevel=2)
         return None
 
 

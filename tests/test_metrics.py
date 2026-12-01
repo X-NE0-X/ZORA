@@ -299,6 +299,13 @@ def test_empty_book_keeps_the_worst_score():
     assert math.isnan(no_gross["sortino"])
 
 
+def test_constant_below_benchmark_returns_cannot_win_on_sharpe():
+    m = _window([1 / 32768] * 3, 1.0)
+    assert 0 < m["cagr"] < 0.02
+    assert m["sharpe"] == -math.inf
+    assert not o.passes(m["sharpe"], 1.0, "sharpe")
+
+
 def test_n_active_counts_live_bars_not_calendar_bars():
     """correctness-08: `n` counts bars in the window, `n_active` bars with exposure.
 

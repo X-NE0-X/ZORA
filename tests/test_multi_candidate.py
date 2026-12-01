@@ -298,8 +298,8 @@ def test_k1_refine_prompt_and_record_carry_no_candidate_key():
     prompt_with = build_messages(cfg, with_cand)[0]["content"]
     assert prompt_with == build_messages(cfg, without)[0]["content"]
     assert "ARRAY" not in prompt_with                    # no multi-candidate block at K=1
-    # (b) the persisted record has no top-level "candidate" and the historic
-    # iterations shape (one entry per history row, three fixed keys).
+    # (b) one candidate per round needs no candidate index. Each iteration
+    # still carries the trade and its measured feedback.
     with tempfile.TemporaryDirectory() as root:
         wf = _wf_cfg(candidates_per_round=1, run_name="mc_k1_rec")
         out = _with_scripted(_walk_script(wf, json.dumps(_obj('-delta(close,w5)'))),
@@ -307,7 +307,9 @@ def test_k1_refine_prompt_and_record_carry_no_candidate_key():
         for r in out["records"]:
             assert "candidate" not in r
             for it in r["iterations"]:
-                assert set(it) == {"iteration", "formula", "is_value", "parameters", "math_contract"}
+                assert set(it) == {"iteration", "formula", "is_value", "parameters", "math_contract",
+                                   "rationale", "mechanism", "entry", "holding_period", "expected_sign",
+                                   "rank_ic", "portfolio"}
 
 
 # --- CLI exposure ----------------------------------------------------------

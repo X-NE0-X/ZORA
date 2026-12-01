@@ -11,6 +11,7 @@ tested in tests/test_metrics.py; what is tested here is the GATE in
 harness/validate.py that the Pass/Fail verdict hangs off.
 """
 import json
+import pytest
 
 from harness.config import RunConfig
 from harness.data import make_synthetic
@@ -45,6 +46,17 @@ def test_healthy_window_clears_the_floor():
     # the tests below would prove nothing.
     v = verdict(_m(), _m(), _cfg())
     assert v["passed"] is True, v["reasons"]
+
+
+def test_undefined_is_objective_cannot_be_selected_or_pass(monkeypatch):
+    cfg = _cfg(max_iters=1, tri_align=False)
+    data = make_synthetic(cfg.symbols, cfg.data_start, cfg.data_end)
+    undefined = _m(sortino=float("nan"))
+    monkeypatch.setattr(_runner, "_is_metrics", lambda *_: undefined)
+    with pytest.raises(RuntimeError, match="no eligible in-sample"):
+        optimize(ScriptedProvider(), cfg, data)
+    result = verdict(undefined, _m(), cfg)
+    assert not result["passed"] and "IS Sortino is undefined" in result["reasons"]
 
 
 def test_mostly_flat_book_cannot_clear_the_floor_on_zero_return_bars():
@@ -92,7 +104,7 @@ def test_optimizer_refuses_candidates_below_the_is_live_bar_floor():
         "parameters": {},
         "rationale": "cross sectional price ranking for a deterministic probe",
         "mechanism": "relative prices form the candidate signal for this probe",
-        "expected_sign": 1,
+        "entry": "next_open", "holding_period": 1, "expected_sign": 1,
     })
     real = _runner._is_metrics
     _runner._is_metrics = lambda *_args, **_kwargs: _m(n=1260, n_active=1)

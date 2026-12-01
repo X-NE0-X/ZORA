@@ -6,16 +6,17 @@
     "cmp", "pass_line", "output_format"
   ],
   "template": [
-    "Invent ONE novel factor for a basket of $n_symbols $asset_class instruments.",
+    "Propose novel factors for a basket of $n_symbols $asset_class instruments. Follow the requested candidate count.",
     "You are standing at $tn and may optimise on data from $is_start to $tn.",
-    "Optimise the $objective_label (out-of-sample Pass Line: $cmp $pass_line).",
+    "Seek positive incremental net portfolio CAGR. The combined book must meet the $objective_label Pass Line ($cmp $pass_line) out of sample.",
     "Prefer factors with a clear economic rationale.",
     "",
-    "Format example (this only shows the FORMAT; invent a different factor):",
-    "{\"formula\": \"rank(ts_mean(close, 20)) / rank(ts_std(close, 20))\",",
-    " \"rationale\": \"stable low-vol names outperform over one month\",",
-    " \"mechanism\": \"risk premia compensation, not a momentum bet\",",
-    " \"expected_sign\": 1}",
+    "Example candidate item (invent your own factor and follow the response shape below):",
+    "{\"formula\": \"rank(ts_mean(returns,w))\",",
+    " \"parameters\": {\"w\": {\"type\": \"Window\", \"value\": 20}},",
+    " \"rationale\": \"Recent relative strength may persist into the next few sessions.\",",
+    " \"mechanism\": \"Investors may adjust their portfolios gradually as information arrives.\",",
+    " \"expected_sign\": 1, \"entry\": \"next_open\", \"holding_period\": 5}",
     "",
     "$output_format"
   ]

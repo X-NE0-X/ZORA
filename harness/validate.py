@@ -13,8 +13,13 @@ the ``min_oos_days`` floor is counted in bars the book actually held exposure on
 """
 from __future__ import annotations
 
+import math
+
+import pandas as pd
+
 from . import objective as _obj
-from .backtest import metrics, run_backtest
+from .backtest import metrics, replay_weights, target_weights
+from .portfolio import LibraryBook, net_gain
 from .factor.protocol import configured_contract
 from .factor.checked_evaluate import ResearchScope
 from .factor.evaluate import evaluate
@@ -29,32 +34,49 @@ def _slice(bt: dict, mask) -> dict:
 
 
 @configured_contract
-def evaluate_windows(formula, panel, config) -> dict:
+def evaluate_windows(formula, panel, config, *, trade=None, members=()) -> dict:
     """Backtest ``formula`` and return IS/OOS metrics computed on one pass."""
-    signal = evaluate(formula, panel, scope=ResearchScope(*config.oos_window(), phase="frozen-OOS"))
-    bt = run_backtest(
-        signal, panel, config.cost_bps, config.gross, config.initial_cash,
-        weight_config=config.backtest_weight_config(),
-        close_delisted_at_last=config.close_delisted_at_last,
-    )
-
     is_start, is_end = config.is_window()
     oos_start, oos_end = config.oos_window()
-    idx = bt["strategy_returns"].index
+    # Exclude every observed training bar from OOS admission as well as scoring.
+    # Calendar bounds that already exclude those bars retain their recorded scope.
+    training_dates = panel.dates[panel.dates <= is_end]
+    if len(training_dates):
+        oos_start = max(oos_start, training_dates[-1] + pd.Timedelta(days=1))
+    panel = panel.slice(end=oos_end)
+    scope = ResearchScope(oos_start, oos_end, phase="frozen-OOS")
+    signal = evaluate(formula, panel, scope=scope)
+    weights = (target_weights(signal, panel, config.gross, config.backtest_weight_config())
+               if trade is None else trade.weights(signal, panel, config))
+    idx = panel.dates
 
     is_mask = (idx >= is_start) & (idx <= is_end)
     # OOS starts strictly after IS ends -> guaranteed no overlap / no leakage.
-    oos_mask = (idx > is_end) & (idx >= oos_start) & (idx <= oos_end)
+    oos_mask = (idx >= oos_start) & (idx <= oos_end)
 
+    def score(targets):
+        bt = replay_weights(targets, panel, config.cost_bps, config.gross, config.initial_cash,
+                            config.close_delisted_at_last)
+        return {"is_metrics": metrics(_slice(bt, is_mask), config.annualization),
+                "oos_metrics": metrics(_slice(bt, oos_mask), config.annualization)}
+
+    standalone = score(weights)
     result = {
-        "is_metrics": metrics(_slice(bt, is_mask), config.annualization),
-        "oos_metrics": metrics(_slice(bt, oos_mask), config.annualization),
+        **standalone,
         # the ACTUAL bars scored in each window (exposed so callers/tests can
         # assert disjointness against real output, not a reimplementation).
         "is_index": idx[is_mask],
         "oos_index": idx[oos_mask],
     }
     result["math_admission"] = signal.attrs["zora_admission"]
+    if trade is not None and members is not None:
+        book = LibraryBook(members, panel, config, scope)
+        baseline = {key: {"cagr": 0.0} for key in standalone} if not members else score(book.baseline)
+        combined = standalone if not members else score(book.with_candidate(weights))
+        result["portfolio"] = {
+            key: {"baseline_cagr": baseline[key]["cagr"], "combined": combined[key],
+                  "delta_cagr": net_gain(combined[key], baseline[key])} for key in standalone
+        }
     return result
 
 
@@ -65,6 +87,8 @@ def verdict(is_metrics: dict, oos_metrics: dict, config) -> dict:
 
     is_v = _obj.value(is_metrics, obj)
     oos_v = _obj.value(oos_metrics, obj)
+    if math.isnan(is_v):
+        reasons.append(f"IS {_obj.label(obj)} is undefined")
 
     # The floor is on bars the book was actually AT RISK on, not on calendar
     # bars: the engine scores a flat bar as a 0.0 return rather than NaN, so a
@@ -105,7 +129,6 @@ def verdict(is_metrics: dict, oos_metrics: dict, config) -> dict:
             f"({cmp} {config.pass_line:.4f})"
         )
 
-    sign_ok = True
     if config.require_sign_consistency:
         proof = _obj.profitability_metric(obj)
         is_profit_v = _obj.value(is_metrics, proof)
@@ -119,7 +142,7 @@ def verdict(is_metrics: dict, oos_metrics: dict, config) -> dict:
                 f"{_obj.label(obj)} remains the optimisation/Pass-Line objective"
             )
 
-    passed = bool(enough_is and enough_oos and active and meets and sign_ok)
+    passed = not reasons
     return {
         "passed": passed,
         "label": "PASS" if passed else "FAIL",

@@ -1497,7 +1497,8 @@ class HarnessTUI(App):
                     )
                     recs = out["records"]
                     npass = sum(1 for r in recs if r["verdict"]["passed"])
-                    emit(f"[b {_pal.GOLD}]{len(recs)} factor(s), {npass} PASS[/] "
+                    emit(f"[b {_pal.GOLD}]{len(recs)} factor(s), {npass} PASS, "
+                         f"{out['manifest']['n_admitted']} admitted[/] "
                          f"-> {out['run_dir']}")
                     self._remember(cfg, store, emit)
                 else:
@@ -1520,6 +1521,7 @@ class HarnessTUI(App):
                             pool.close()
                     manifest = store.read_manifest()
                     manifest.update({"n_factors": 1,
+                                     "n_admitted": int(rec["library_admission"]["admitted"]),
                                      "n_pass": int(rec["verdict"]["passed"]),
                                      "data_version": rec["data_version"]})
                     store.write_manifest(manifest)

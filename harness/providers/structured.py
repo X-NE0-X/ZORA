@@ -16,6 +16,7 @@ def api_schema(schema: dict, provider: str) -> tuple[dict, str]:
     def visit(node: dict) -> dict:
         nonlocal converted_parameters
         out = deepcopy(node)
+        out.pop("default", None)  # local reference value; live providers require an explicit response
         if out.get("type") == "object":
             props = out.get("properties", {})
             if isinstance(out.get("additionalProperties"), dict):

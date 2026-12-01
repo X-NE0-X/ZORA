@@ -6,13 +6,9 @@
     "Here are the in-sample results of your previous factor(s), with the full",
     "metric set shown for each:",
     "$history_block",
-    "Your optimisation objective is the $objective_label (out-of-sample Pass Line:",
-    "$cmp $pass_line) --- that is the metric your factor is ultimately judged on, so",
-    "work to improve it. The other numbers above (return, risk, drawdown, turnover,",
-    "breadth) are the full picture: use them to improve the $objective_label WITHOUT",
-    "quietly breaking the book --- a great ratio on a near-empty position or one with",
-    "absurd turnover is not real. Decide what is worth changing, then propose a",
-    "better factor.",
+    "Use incremental net portfolio CAGR to decide which mechanism to refine. The frozen",
+    "combined book must meet the $objective_label Pass Line ($cmp $pass_line).",
+    "Compare the observed return horizons, costs and duplicated holdings when proposing the next trade.",
     "",
     "$output_format"
   ]

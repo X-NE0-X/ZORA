@@ -111,7 +111,7 @@ def _proposal(rationale, mechanism):
         "parameters": {"w": {"type": "Window", "value": 5}},
         "rationale": rationale,
         "mechanism": mechanism,
-        "expected_sign": -1,
+        "entry": "next_open", "holding_period": 1, "expected_sign": -1,
     })
 
 
@@ -131,8 +131,10 @@ def test_interpretability_parsing_enforced():
     else:
         raise AssertionError("thin rationale/mechanism must be rejected when required")
 
-    # when not required, a thin proposal is fine
-    parse_proposal(thin, require_interpretability=False)
+    # Every trade needs a mechanism. Extra prose quality checks are optional.
+    with pytest.raises(ProposalError, match="mechanism"):
+        parse_proposal(thin, require_interpretability=False)
+    parse_proposal(_proposal("reversal", "Overreaction"), require_interpretability=False)
 
 
 
@@ -141,7 +143,7 @@ def test_interpretability_rejects_nondistinct_fields():
     # rationale == mechanism must be rejected when interpretability is required
     same = "Short-term reversal from retail overreaction to recent 5-day moves."
     dup = json.dumps({"formula": "-delta(close,w)", "parameters": {"w": {"type": "Window", "value": 5}}, "rationale": same,
-                      "mechanism": same, "expected_sign": -1})
+                      "mechanism": same, "entry": "next_open", "holding_period": 1, "expected_sign": -1})
     try:
         parse_proposal(dup, require_interpretability=True)
     except ProposalError:
@@ -157,7 +159,7 @@ def test_interpretability_rejects_nondistinct_fields():
         "parameters": {"lookback": {"type": "Window", "value": 20}},
         "rationale": long_formula,
         "mechanism": "Liquidity providers earn the spread as prices mean-revert.",
-        "expected_sign": -1,
+        "entry": "next_open", "holding_period": 1, "expected_sign": -1,
     })
     try:
         parse_proposal(parroted, require_interpretability=True)

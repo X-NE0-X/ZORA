@@ -12,7 +12,9 @@ If a window's explicit bounds are set they win; otherwise the clock is used.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field, fields
+from numbers import Integral, Real
 
 import pandas as pd
 
@@ -205,6 +207,7 @@ class RunConfig:
     # unverified hypothesis. This switch controls annotations, never admission.
     tri_align: bool = True
     math_contract: str = STRICT
+    trade_contract: str = "next-open-portfolio-v1"
 
     # --- iteration / model -------------------------------------------------
     provider: str = "scripted"                # scripted|claude|openai|deepseek|codex|opencode
@@ -224,9 +227,8 @@ class RunConfig:
     # the only axis in this harness that is causally independent: refine rounds
     # read the previous round's metrics, and each walk-forward date reads the
     # earlier dates' verdicts, so depth and the walk are sequential BY
-    # CONSTRUCTION and always will be. With the default candidates_per_round=1
-    # there is exactly one backtest per round and n_jobs has nothing to do ---
-    # raise K first, then raise this.
+    # CONSTRUCTION. Single-candidate rounds run their standalone and portfolio
+    # comparisons inline. Worker count is capped at the configured breadth.
     #
     # Threads were measured and rejected: nothing on the hot path (vectorbt's
     # numba kernels, the vendored engine, the pandas reshapes) releases the GIL
@@ -293,6 +295,8 @@ class RunConfig:
 
     def __post_init__(self):
         require_contract(self.math_contract)
+        if self.trade_contract != "next-open-portfolio-v1":
+            raise ValueError("unsupported trade contract")
         from .providers.codex_controls import model_defaults, validate_config
         default_model = model_defaults(self.provider)
         if not self.model:
@@ -338,8 +342,13 @@ class RunConfig:
             )
         # An empty universe yields a zero-column panel: no cross-section to rank,
         # nothing to backtest. Catch it here rather than deep in the data layer.
-        if not self.symbols:
+        if not isinstance(self.symbols, (list, tuple)) or not self.symbols:
             raise ValueError("symbols must be a non-empty universe (>= 1 symbol)")
+        if any(not isinstance(symbol, str) or not symbol.strip() for symbol in self.symbols):
+            raise ValueError("symbols must be non-empty strings")
+        self.symbols = [symbol.strip() for symbol in self.symbols]
+        if len(set(self.symbols)) != len(self.symbols):
+            raise ValueError("symbols must be unique")
 
         # A window override is only honoured when BOTH of its bounds are given
         # (see is_window/oos_window). Half a window silently falls back to the
@@ -354,6 +363,12 @@ class RunConfig:
                 "oos_start and oos_end must be set together (or both left empty to "
                 "use the research clock)"
             )
+        if self.is_start:
+            start, end = self.is_window()
+            if not start <= end <= pd.Timestamp(self.research_date):
+                raise ValueError("IS bounds must satisfy is_start <= is_end <= research_date")
+        if self.oos_start and not pd.Timestamp(self.oos_start) <= pd.Timestamp(self.oos_end):
+            raise ValueError("oos_start must be on or before oos_end")
 
         # Numeric sanity: catch nonsensical knobs up front rather than producing
         # empty windows / silent no-ops deep in the backtest.
@@ -361,25 +376,23 @@ class RunConfig:
             if not cond:
                 raise ValueError(msg)
 
-        _require(self.is_years > 0, f"is_years must be > 0, got {self.is_years}")
-        _require(self.oos_days > 0, f"oos_days must be > 0, got {self.oos_days}")
+        for key in ("is_years", "oos_days", "max_iters", "candidates_per_round", "n_jobs",
+                    "min_is_days", "min_oos_days", "annualization", "top_k", "hold_every",
+                    "rebalance_every", "max_tokens", "warmup"):
+            value = getattr(self, key)
+            minimum = 0 if key == "warmup" else 1
+            _require(isinstance(value, Integral) and not isinstance(value, bool) and value >= minimum,
+                     f"{key} must be an integer >= {minimum}, got {value!r}")
+        for key in ("cost_bps", "gross", "initial_cash", "retry_backoff", "retry_max_delay",
+                    "pass_line", "temperature", "top_q"):
+            value = getattr(self, key)
+            _require(isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value),
+                     f"{key} must be finite, got {value!r}")
         self.oos_mode = str(self.oos_mode).strip().lower()
         _require(self.oos_mode in {"fixed_days", "per_step"},
                  "oos_mode must be 'fixed_days' or 'per_step', "
                  f"got {self.oos_mode!r}")
-        _require(self.max_iters >= 1, f"max_iters must be >= 1, got {self.max_iters}")
-        _require(self.candidates_per_round >= 1,
-                 f"candidates_per_round must be >= 1, got {self.candidates_per_round}")
-        _require(self.n_jobs >= 1, f"n_jobs must be >= 1 (1 = no worker "
-                                   f"processes), got {self.n_jobs}")
-        # The one field that had no validation, and the most expensive to get
-        # wrong --- a typo used to delete a finished run's ledger AND its LLM
-        # trace before failing (see _check_frequency).
         _check_frequency(self.frequency)
-        _require(self.min_is_days >= 1,
-                 f"min_is_days must be >= 1, got {self.min_is_days}")
-        _require(self.min_oos_days >= 1,
-                 f"min_oos_days must be >= 1, got {self.min_oos_days}")
         # 0 is legal for both backoff knobs (either one disables the pause); negative is
         # not --- time.sleep would raise deep inside a failing search.
         _require(self.retry_backoff >= 0,
@@ -390,32 +403,13 @@ class RunConfig:
         _require(self.gross > 0, f"gross must be > 0, got {self.gross}")
         _require(self.initial_cash > 0,
                  f"initial_cash must be > 0, got {self.initial_cash}")
-        _require(self.annualization > 0,
-                 f"annualization must be > 0, got {self.annualization}")
         self.selection_mode = str(self.selection_mode).strip().lower()
         _require(self.selection_mode in {"none", "top_q", "top_k"},
                  "selection_mode must be 'none', 'top_q' or 'top_k', "
                  f"got {self.selection_mode!r}")
         _require(0.0 < self.top_q <= 1.0,
                  f"top_q must be > 0 and <= 1, got {self.top_q}")
-        _require(self.top_k >= 1,
-                 f"top_k must be >= 1, got {self.top_k}")
-        _require(self.hold_every >= 1,
-                 f"hold_every must be >= 1, got {self.hold_every}")
-        _require(self.rebalance_every >= 1,
-                 f"rebalance_every must be >= 1, got {self.rebalance_every}")
-        _require(self.warmup >= 0,
-                 f"warmup must be >= 0, got {self.warmup}")
-        _require(self.temperature == self.temperature
-                 and abs(self.temperature) != float("inf")
-                 and self.temperature >= 0,
-                 f"temperature must be finite and >= 0, got {self.temperature}")
-        _require(self.max_tokens >= 1,
-                 f"max_tokens must be >= 1, got {self.max_tokens}")
-        # pass_line may legitimately be negative (e.g. maxdd Pass Line -0.2), so
-        # only rule out non-finite values.
-        _require(self.pass_line == self.pass_line and abs(self.pass_line) != float("inf"),
-                 f"pass_line must be finite, got {self.pass_line}")
+        _require(self.temperature >= 0, f"temperature must be >= 0, got {self.temperature}")
 
     # --- derived date windows ---------------------------------------------
     def is_window(self) -> tuple[pd.Timestamp, pd.Timestamp]:

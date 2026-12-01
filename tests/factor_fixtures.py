@@ -9,4 +9,4 @@ def window_bindings(formula):
 
 def factor_object(formula, sign=1, rationale="r" * 50, mechanism="m" * 50):
     return {"formula": formula, "parameters": window_bindings(formula),
-            "rationale": rationale, "mechanism": mechanism, "expected_sign": sign}
+            "rationale": rationale, "mechanism": mechanism, "entry": "next_open", "holding_period": 1, "expected_sign": sign}

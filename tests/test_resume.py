@@ -6,12 +6,17 @@ import contextlib
 import io
 import os
 import tempfile
+from pathlib import Path
+
+import pytest
 
 from harness.config import RunConfig
 from harness.data import _harness_root
 from harness.runner import (_config_conflicts, _deep_eq, _replay_core, norm_config,
                             replay, run_walk_forward)
 from harness.store import Store
+from harness.data import make_synthetic
+from harness.providers.scripted import ScriptedProvider
 
 SYMS = ["A", "B", "C", "D", "E", "F"]
 
@@ -63,6 +68,46 @@ def test_resume_skips_done_dates_and_keeps_ledger():
         assert rec_2022["n_prior_factors"] == expected_prior
 
 
+@pytest.mark.parametrize("damage", ["mode", "gap", "duplicate", "missing_trace", "corrupt_trace",
+                                     "hashless_trace", "empty_completion", "short_ledger", "aggregated_journal"])
+def test_resume_refuses_inconsistent_checkpoints_before_writing(tmp_path, damage):
+    cfg = _cfg(t_0="2021-01-01", t_p="2022-01-01", max_iters=2)
+    panel = make_synthetic(cfg.symbols, cfg.data_start, cfg.data_end)
+    store = Store(str(tmp_path), cfg.run_name)
+    manifest = {"config": cfg.to_dict(), "data_version": panel.version, "n_factors": 1}
+    if damage == "mode":
+        manifest["execution_mode"] = "single-date"
+    if damage == "short_ledger":
+        manifest["n_factors"] = 2
+    if damage == "aggregated_journal":
+        manifest["journal"] = {"wins": [{"formula": "close", "oos_end": "2020-02-01"}],
+                               "losses": [], "n_runs": 5}
+    store.write_manifest(manifest)
+    row = {"research_date": "2022-01-01" if damage == "gap" else "2021-01-01",
+           "formula": "close", "data_version": panel.version, "n_completions": 2,
+           "verdict": {"passed": True}}
+    store.append_factor(row)
+    if damage == "duplicate":
+        store.append_factor(row)
+    if damage != "missing_trace":
+        entry = b'{"prompt_hash":"hash","text":"result"}\n'
+        trace = entry * 4
+        if damage == "hashless_trace":
+            trace = b'{"text":"result"}\n' + entry * 3
+        if damage == "empty_completion":
+            trace = b'{"prompt_hash":"hash"}\n' + entry * 3
+        if damage == "corrupt_trace":
+            trace = b'{}\ninvalid\n{}\n{}\n'
+        Path(store.trace_path).write_bytes(trace)
+    def snapshot():
+        return {p.name: p.read_bytes() for p in Path(store.run_dir).glob("*.json*")}
+    before = snapshot()
+    provider = ScriptedProvider()
+    with pytest.raises(ValueError, match="cannot resume"):
+        run_walk_forward(cfg, str(tmp_path), resume=True, provider=provider, panel=panel)
+    assert snapshot() == before and provider._i == 0
+
+
 def test_resume_drops_orphan_trace_from_partial_kill():
     # Regression (H1): a date killed mid-run leaves orphan trace entries on disk
     # with no ledger row. Resume must cut them so the trace realigns with the
@@ -82,7 +127,7 @@ def test_resume_drops_orphan_trace_from_partial_kill():
         # Make them valid-but-distinct proposals: if they ever leak into replay,
         # the replayed formula would differ and the assertions below would catch it.
         orphan = json.dumps({"formula": "close", "parameters": {}, "rationale": "orphan " * 12,
-                             "mechanism": "orphan mechanism " * 6, "expected_sign": 1})
+                             "mechanism": "orphan mechanism " * 6, "entry": "next_open", "holding_period": 1, "expected_sign": 1})
         k = min(3, mi - 1)  # a partial date, not a completed proposal block
         for _ in range(k):
             store.append_trace({"text": orphan, "model": "x",

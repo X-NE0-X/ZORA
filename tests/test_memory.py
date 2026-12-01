@@ -11,6 +11,10 @@ import json
 import os
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
 
 from harness import cli, memory
 from harness.config import RunConfig
@@ -160,7 +164,8 @@ def test_remember_never_raises_on_a_broken_journal():
                 pass                      # confirms the path really does blow up
             else:
                 raise AssertionError("expected the blocked journal root to raise")
-            assert memory.remember(store, blocked) is None, "remember must swallow it"
+            with pytest.warns(RuntimeWarning, match="journal"):
+                assert memory.remember(store, blocked) is None
             # ... and the same store archives fine once the root is usable
             assert memory.remember(store, os.path.join(d, "ok")) is not None
 
@@ -377,6 +382,53 @@ def test_lessons_respects_caps_and_is_none_when_empty():
             _factor(f"20{10 + i}-01-01", passed=False, formula=f"delta(close,w{i+1})")
             for i in range(20)], mem)
         assert len(memory.lessons(mem, max_losses=5)["losses"]) == 5
+
+
+def test_later_evidence_cannot_change_an_earlier_prompt(tmp_path):
+    cfg = RunConfig(research_date="2024-01-02", is_start="2019-01-02", is_end="2022-01-03")
+    original = [_factor("2020-01-02", passed=True, formula="rank(close)", oos=1.5),
+                _factor("2020-02-03", passed=False, formula="rank(volume)")]
+    memory.archive(_manifest(), original, str(tmp_path))
+    def prompt():
+        return build_messages(cfg, None, journal=memory.lessons(str(tmp_path)))[0]["content"]
+    before = prompt()
+    assert "rank(close)" in before and "rank(volume)" in before and "across 1 previous" in before
+
+    # Same formula with a new failure mode, in the same scoring context.
+    memory.archive(_manifest(), [_factor("2022-02-01", passed=False, formula="rank(volume)",
+                                        reasons=["later evidence"])], str(tmp_path))
+    # A second run fills both caps, all after the explicit IS endpoint.
+    later = [_factor(f"2022-03-{i:02d}", passed=True, formula=f"ts_mean(close,w{i})", oos=1.6)
+             for i in range(1, 12)]
+    later += [_factor(f"2022-04-{i:02d}", passed=False, formula=f"ts_std(volume,w{i})")
+              for i in range(1, 17)]
+    memory.archive(_manifest(run_name="later"), later, str(tmp_path))
+    assert prompt() == before
+    from harness.proposer import journal_as_of
+    after = journal_as_of(memory.lessons(str(tmp_path)), "2025-01-01")
+    assert len(after["wins"]) == 10 and len(after["losses"]) == 15 and after["n_runs"] == 2
+    repeated = next(item for item in after["losses"] if item["formula"] == "rank(volume)")
+    assert repeated["n_seen"] == 2 and "later evidence" in repeated["modes"]
+
+
+def test_concurrent_archives_keep_all_dates_and_preserve_unreadable_entry(tmp_path):
+    manifest = _manifest()
+    def write(day):
+        return memory.archive(manifest, [_factor(f"2021-03-{day:02d}", passed=False)], str(tmp_path))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(write, range(1, 13)))
+    entries = memory.load_entries(str(tmp_path))
+    assert len(entries) == 1 and len(entries[0]["factors"]) == 12
+    path = Path(memory.raw_dir(str(tmp_path))) / (entries[0]["run_id"] + ".json")
+    path.write_bytes(b'{"note":')
+    with pytest.raises(ValueError):
+        write(13)
+    assert path.read_bytes() == b'{"note":'
+    path.write_text('["invalid journal entry"]', encoding="utf-8")
+    assert memory.load_entries(str(tmp_path)) == []
+    with pytest.raises(ValueError):
+        write(13)
+    assert path.read_text(encoding="utf-8") == '["invalid journal entry"]'
 
 
 def test_journal_is_absent_from_the_prompt_unless_supplied():
@@ -596,7 +648,7 @@ def test_an_open_lesson_is_withheld_from_a_real_run_and_still_replays():
                    for a, b in zip(recorded, replayed))
 
 
-def test_resume_keeps_the_journal_the_run_started_with():
+def test_resume_keeps_the_journal_the_run_started_with(monkeypatch):
     """A journal that grew mid-session must not re-prompt the second half."""
     with tempfile.TemporaryDirectory() as art, tempfile.TemporaryDirectory() as mem:
         run_walk_forward(_wf_cfg("r1"), artifacts_root=art, memory_root=mem)
@@ -608,6 +660,9 @@ def test_resume_keeps_the_journal_the_run_started_with():
                        [_factor("2020-01-01", passed=True,
                                 formula='ts_mean(volume,w99)', oos=2.5)], mem)
         assert memory.lessons(mem) != started_with, "the journal really did move"
+        def unexpected_read(_root):
+            pytest.fail("resume must use the journal frozen in the manifest")
+        monkeypatch.setattr(memory, "lessons", unexpected_read)
 
         out = run_walk_forward(_wf_cfg("r1", t_p="2023-01-01"), artifacts_root=art,
                                memory_root=mem, resume=True)

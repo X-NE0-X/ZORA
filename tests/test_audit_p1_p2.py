@@ -80,6 +80,27 @@ def test_f02_walk_pins_one_load_and_checkpoint_identity(tmp_path, monkeypatch):
     assert all(r["data_version"] == panel.version for r in out["records"])
     assert checkpoints[0]["data_version"] == panel.version
     assert checkpoints[0]["n_factors"] == checkpoints[0]["n_pass"] == 0
+    loads.clear()
+    store = Store(str(tmp_path), cfg.run_name)
+    replayed = runner.replay(store.read_manifest(), store.read_trace())
+    assert len(loads) == 1 and len(replayed) == 2
+
+
+def test_single_date_cli_backtests_the_panel_it_preflighted(tmp_path, monkeypatch):
+    from harness import cli
+    cfg = _cfg(max_iters=1)
+    panel = make_synthetic(cfg.symbols, cfg.data_start, cfg.data_end)
+    calls = []
+    def load(_cfg):
+        calls.append(True)
+        assert len(calls) == 1
+        return panel
+    monkeypatch.setattr(runner, "load_panel", load)
+    monkeypatch.setattr(cli, "_ARTIFACTS", str(tmp_path))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+    assert cli.main(["run", "--config", str(path), "--no-memory"]) == 0
+    assert Store(str(tmp_path), cfg.run_name).read_factors()[0]["data_version"] == panel.version
 
 
 def _schema_nodes(node):
@@ -144,7 +165,7 @@ def test_f03_fake_sdk_captures_wire_conversion(kind, count):
 def _wire_proposal(value=20):
     return {"formula": "rank(ts_mean(returns,w))",
             "parameters": [{"name": "w", "type": "Window", "value": value}],
-            "rationale": "r" * 50, "mechanism": "m" * 50, "expected_sign": 1}
+            "rationale": "r" * 50, "mechanism": "m" * 50, "entry": "next_open", "holding_period": 1, "expected_sign": 1}
 
 
 def test_f03_array_binding_is_identical_to_local_map():

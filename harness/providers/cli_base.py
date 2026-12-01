@@ -278,6 +278,16 @@ def _stop_tree(proc: subprocess.Popen, job=None) -> None:
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 stream.close()
+    if os.name == "posix":
+        # The group leader can exit before its children receive SIGKILL. Wait
+        # for the group to disappear, with a bound for hosts that delay reaping.
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
 
 
 def _cancellable_cli(cmd, timeout, env, stdin):

@@ -23,24 +23,22 @@ def test_rejected_bindings_distinguish_actual_next_round_prompts(monkeypatch, ki
     failure = "controlled offline IS scoring failure"
     scored = []
 
-    def is_metrics(factor, _panel, _cfg):
-        window = factor.bindings()["w"]["value"]
+    from harness.portfolio import Trade
+    build_weights = Trade.weights
+
+    def weights(trade, signal, panel, config):
+        window = trade.factor.bindings()["w"]["value"]
         scored.append(window)
         if window != 20:
             raise FactorEvalError(failure)
-        return deepcopy(metrics)
+        return build_weights(trade, signal, panel, config)
 
-    monkeypatch.setattr(runner, "_is_metrics", is_metrics)
+    monkeypatch.setattr(Trade, "weights", weights)
+    monkeypatch.setattr(runner, "_is_metrics", lambda *_: deepcopy(metrics))
 
     class Pool:
         def metrics(self, factors, _panel, _cfg):
-            results = []
-            for factor in factors:
-                try:
-                    results.append((True, is_metrics(factor, _panel, _cfg)))
-                except FactorEvalError as exc:
-                    results.append((False, str(exc)))
-            return results
+            return [(True, deepcopy(metrics)) for _ in factors]
 
     def attempt(rejected_window):
         class Offline:
@@ -56,7 +54,7 @@ def test_rejected_bindings_distinguish_actual_next_round_prompts(monkeypatch, ki
                 payload = {"formula": rejected_formula if first else "rank(ts_mean(returns,w))",
                            "parameters": {"w": {"type": "Window", "value": rejected_window if first else 20}},
                            "rationale": "offline hypothesis", "mechanism": "offline mechanism",
-                           "expected_sign": 1}
+                           "entry": "next_open", "holding_period": 1, "expected_sign": 1}
                 return ProviderResponse(text=json.dumps(payload), model="offline", provider=self.name)
 
         cfg = RunConfig(symbols=panel.symbols, max_iters=2, tri_align=False,
